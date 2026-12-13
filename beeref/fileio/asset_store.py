@@ -1,0 +1,255 @@
+# This file is part of PureTagRef (based on BeeRef).
+# Licensed under GPLv3.
+
+"""Space-saving global content-addressed (SHA-256) WebP asset & thumbnail pool.
+
+- Local disk images are referenced by path in .bee files (zero image duplication
+  inside the project file) and get a tiny deduplicated WebP thumbnail fallback.
+- Clipboard / pasted images (no local file) are compressed to WebP and stored
+  once in the global deduplicated blob pool, shared across all reference boards.
+"""
+
+import hashlib
+import io
+import logging
+import os
+import sys
+import threading
+
+from PIL import Image
+from PyQt6 import QtCore, QtGui
+
+from beeref import constants
+
+
+logger = logging.getLogger(__name__)
+
+THUMB_MAX_DIM = 512
+THUMB_QUALITY = 75
+BLOB_QUALITY = 85
+PORTABLE_QUALITY = 84
+
+
+def get_app_root() -> str:
+    """Return the application directory (next to exe when frozen, else project root)."""
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    # beeref/fileio/asset_store.py -> project root is 2 levels up from beeref/
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def get_pool_root(custom_root=None) -> str:
+    """Return (and create if needed) the deduplicated asset pool under the app directory."""
+    if custom_root:
+        root = custom_root
+    else:
+        root = os.path.join(get_app_root(), 'asset_pool')
+    os.makedirs(os.path.join(root, 'thumbs'), exist_ok=True)
+    os.makedirs(os.path.join(root, 'blobs'), exist_ok=True)
+    return root
+
+
+def _sharded_path(root: str, category: str, content_hash: str, ext: str = 'webp') -> str:
+    shard = content_hash[:2] if len(content_hash) >= 2 else '00'
+    folder = os.path.join(root, category, shard)
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, f'{content_hash}.{ext}')
+
+
+def hash_bytes_sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def hash_file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        while True:
+            chunk = f.read(1024 * 256)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _qimage_to_pil(qimg: QtGui.QImage) -> Image.Image:
+    """Convert QImage to a Pillow Image (preserving alpha when present)."""
+    if qimg.hasAlphaChannel():
+        converted = qimg.convertToFormat(QtGui.QImage.Format.Format_RGBA8888)
+        mode = 'RGBA'
+    else:
+        converted = qimg.convertToFormat(QtGui.QImage.Format.Format_RGB888)
+        mode = 'RGB'
+
+    w = converted.width()
+    h = converted.height()
+    bpl = converted.bytesPerLine()
+    ptr = converted.bits()
+    ptr.setsize(h * bpl)
+    raw = bytes(ptr)
+    return Image.frombuffer(mode, (w, h), raw, 'raw', mode, bpl, 1).copy()
+
+
+QUALITY_PRESET_MAP = {
+    'ultra': (90, False),     # 超清 (WebP Q90)
+    'high': (82, False),      # 高清均衡 (WebP Q82)
+    'compact': (70, False),   # 极致省空间 (WebP Q70)
+    'lossless': (100, True),  # 无损 WebP
+}
+
+
+def qimage_to_webp_bytes(
+    qimg: QtGui.QImage,
+    quality: int = BLOB_QUALITY,
+    max_dim: int = None,
+    lossless: bool = False,
+    high_quality_resize: bool = False,
+) -> bytes:
+    """Encode QImage as WebP bytes with optional Lanczos downscaling & lossless mode."""
+    if qimg.isNull():
+        return b''
+    pil_img = _qimage_to_pil(qimg)
+    if max_dim and max_dim > 0 and max(pil_img.width, pil_img.height) > max_dim:
+        resample = Image.Resampling.LANCZOS if high_quality_resize else Image.Resampling.BILINEAR
+        pil_img.thumbnail((max_dim, max_dim), resample)
+    buf = io.BytesIO()
+    if lossless:
+        pil_img.save(buf, format='WEBP', lossless=True, quality=75, method=1)
+    else:
+        pil_img.save(buf, format='WEBP', quality=quality, method=1)
+    return buf.getvalue()
+
+
+def _atomic_write_once(target_path: str, data: bytes):
+    """Thread-safe atomic write that skips if target_path already exists."""
+    if os.path.exists(target_path):
+        return
+    tmp = f'{target_path}.{threading.get_ident()}.tmp'
+    try:
+        with open(tmp, 'wb') as f:
+            f.write(data)
+        try:
+            os.replace(tmp, target_path)
+        except OSError:
+            # Another thread finished writing the identical content-addressed file first
+            if not os.path.exists(target_path):
+                raise
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def ensure_thumbnail(
+    qimg: QtGui.QImage,
+    content_hash: str,
+    pool_root: str = None,
+) -> str:
+    """Create a deduplicated WebP thumbnail if not already cached."""
+    root = get_pool_root(pool_root)
+    thumb_path = _sharded_path(root, 'thumbs', content_hash, 'webp')
+    if not os.path.exists(thumb_path) and not qimg.isNull():
+        data = qimage_to_webp_bytes(qimg, quality=THUMB_QUALITY, max_dim=THUMB_MAX_DIM)
+        if data:
+            _atomic_write_once(thumb_path, data)
+    return thumb_path
+
+
+def _fit_within_max_bytes(
+    qimg: QtGui.QImage,
+    data: bytes,
+    max_bytes: int,
+    start_quality: int,
+    start_max_dim: int,
+) -> bytes:
+    """Adaptively tune quality (then Lanczos scale if still needed) so output <= max_bytes."""
+    if max_bytes <= 0 or len(data) <= max_bytes:
+        return data
+
+    # Step 1: gently step down WebP quality while keeping resolution sharp
+    cur_q = min(start_quality, 88)
+    for q in (84, 76, 68, 60):
+        if q >= cur_q:
+            continue
+        candidate = qimage_to_webp_bytes(
+            qimg, quality=q, max_dim=start_max_dim or None,
+            lossless=False, high_quality_resize=True)
+        data = candidate
+        if len(data) <= max_bytes:
+            return data
+
+    # Step 2: if still over limit (very dense/huge image), downscale gradually with Lanczos
+    cur_dim = start_max_dim if (start_max_dim and start_max_dim > 0) else max(qimg.width(), qimg.height())
+    for _ in range(5):
+        cur_dim = max(320, int(cur_dim * 0.82))
+        candidate = qimage_to_webp_bytes(
+            qimg, quality=68, max_dim=cur_dim,
+            lossless=False, high_quality_resize=True)
+        data = candidate
+        if len(data) <= max_bytes:
+            return data
+    return data
+
+
+def store_pooled_image(qimg: QtGui.QImage, pool_root: str = None) -> str:
+    """Compress a pasted/imported image according to user Import rules and deduplicate it."""
+    from beeref.config import BeeSettings
+    settings = BeeSettings()
+    max_dim = int(settings.valueOrDefault('Import/max_dimension'))
+    threshold_kb = int(settings.valueOrDefault('Import/size_threshold_kb'))
+    max_output_mb = float(settings.valueOrDefault('Import/max_output_mb'))
+    preset = settings.valueOrDefault('Import/quality_preset')
+    target_q, target_lossless = QUALITY_PRESET_MAP.get(preset, (90, False))
+
+    w, h = qimg.width(), qimg.height()
+    exceeds_dim = (max_dim > 0 and max(w, h) > max_dim)
+
+    # First encode: if under size threshold and under max_dim, preserve near-lossless Q94;
+    # otherwise apply user's chosen compression preset & Lanczos max_dim cap.
+    if threshold_kb > 0 and not exceeds_dim:
+        high_data = qimage_to_webp_bytes(qimg, quality=94, max_dim=None, lossless=False)
+        if len(high_data) <= threshold_kb * 1024:
+            data = high_data
+        else:
+            data = qimage_to_webp_bytes(
+                qimg, quality=target_q, max_dim=max_dim or None,
+                lossless=target_lossless, high_quality_resize=True)
+    else:
+        data = qimage_to_webp_bytes(
+            qimg, quality=target_q, max_dim=max_dim or None,
+            lossless=target_lossless, high_quality_resize=True)
+
+    # Enforce user's maximum output size cap (in MB) if configured (> 0)
+    if max_output_mb > 0:
+        max_bytes = int(max_output_mb * 1024 * 1024)
+        if len(data) > max_bytes:
+            data = _fit_within_max_bytes(qimg, data, max_bytes, target_q, max_dim)
+
+    content_hash = hash_bytes_sha256(data)
+    root = get_pool_root(pool_root)
+    blob_path = _sharded_path(root, 'blobs', content_hash, 'webp')
+    if not os.path.exists(blob_path):
+        _atomic_write_once(blob_path, data)
+    ensure_thumbnail(qimg, content_hash, pool_root=root)
+    return content_hash
+
+
+def load_pooled_qimage(content_hash: str, pool_root: str = None) -> QtGui.QImage:
+    if not content_hash:
+        return QtGui.QImage()
+    root = get_pool_root(pool_root)
+    blob_path = _sharded_path(root, 'blobs', content_hash, 'webp')
+    if os.path.exists(blob_path):
+        return QtGui.QImage(blob_path)
+    return QtGui.QImage()
+
+
+def load_thumbnail_qimage(content_hash: str, pool_root: str = None) -> QtGui.QImage:
+    if not content_hash:
+        return QtGui.QImage()
+    root = get_pool_root(pool_root)
+    thumb_path = _sharded_path(root, 'thumbs', content_hash, 'webp')
+    if os.path.exists(thumb_path):
+        return QtGui.QImage(thumb_path)
+    return QtGui.QImage()
