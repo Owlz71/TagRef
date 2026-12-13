@@ -68,6 +68,9 @@ class BeeRefMainWindow(QtWidgets.QMainWindow):
         self.activateWindow()
 
     def closeEvent(self, event):
+        if not self.view.handle_close_save():
+            event.ignore()
+            return
         geom = self.saveGeometry()
         self.view.settings.setValue('MainWindow/geometry', geom)
         event.accept()

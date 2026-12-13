@@ -840,11 +840,76 @@ class BeeGraphicsView(MainControlsMixin,
                 parent=self)
             self.worker.start()
 
+    def handle_close_save(self) -> bool:
+        """Auto-save existing board on close (or prompt for untitled board).
+
+        Returns True if the window is allowed to close, False if user canceled.
+        """
+        # Commit any in-progress text edit or crop before saving
+        if self.scene.edit_item is not None:
+            self.scene.edit_item.exit_edit_mode(commit=True)
+        if self.scene.crop_item is not None:
+            self.scene.crop_item.exit_crop_mode(confirm=True)
+
+        has_items = bool(self.scene.items_for_save())
+        if self.undo_stack.isClean() or not has_items:
+            return True
+
+        auto_save = self.settings.valueOrDefault('Save/auto_save_on_close')
+        if auto_save and self.filename:
+            try:
+                fileio.save_bee(self.filename, self.scene, create_new=False)
+                self.undo_stack.setClean()
+                logger.info(f'Auto-saved on close: {self.filename}')
+                return True
+            except Exception as e:
+                logger.exception(f'Auto-save on close failed: {e}')
+                reply = QtWidgets.QMessageBox.warning(
+                    self,
+                    '自动保存失败',
+                    f'关闭时自动保存到 {self.filename} 失败：\n{e}\n\n是否仍要退出？',
+                    QtWidgets.QMessageBox.StandardButton.Yes
+                    | QtWidgets.QMessageBox.StandardButton.Cancel,
+                )
+                return reply == QtWidgets.QMessageBox.StandardButton.Yes
+
+        if self.settings.valueOrDefault('Save/confirm_close_unsaved'):
+            box = QtWidgets.QMessageBox(self)
+            box.setWindowTitle('保存更改？')
+            box.setText('当前画布有尚未保存的更改，关闭前是否保存为 .trf 文件？')
+            btn_save = box.addButton('保存', QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+            btn_discard = box.addButton('不保存直接关闭', QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+            btn_cancel = box.addButton('取消', QtWidgets.QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(btn_save)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is btn_cancel:
+                return False
+            if clicked is btn_save:
+                filename = self.filename
+                if not filename:
+                    filename, _ = QtWidgets.QFileDialog.getSaveFileName(
+                        parent=self,
+                        caption='保存画布',
+                        filter=f'{constants.APPNAME} File (*.trf)')
+                if not filename:
+                    return False
+                if not fileio.is_bee_file(filename):
+                    filename = f'{filename}{fileio.DEFAULT_PROJECT_EXT}'
+                try:
+                    fileio.save_bee(filename, self.scene, create_new=(filename != self.filename))
+                    self.filename = filename
+                    self.undo_stack.setClean()
+                except Exception as e:
+                    logger.exception(f'Save on close failed: {e}')
+                    return False
+            # clicked is btn_discard -> proceed to close
+        return True
+
     def on_action_quit(self):
-        confirm = self.get_confirmation_unsaved_changes(
-            'There are unsaved changes. Are you sure you want to quit?')
-        if confirm:
-            logger.info('User quit. Exiting...')
+        if self.parent is not None:
+            self.parent.close()
+        elif self.handle_close_save():
             self.app.quit()
 
     def on_action_settings(self):
@@ -970,6 +1035,7 @@ class BeeGraphicsView(MainControlsMixin,
         img = clipboard.image()
         if not img.isNull():
             item = BeePixmapItem(img)
+            item.apply_auto_trim_if_enabled()
             self.undo_stack.push(commands.InsertItems(self.scene, [item], pos))
             if len(self.scene.items()) == 1:
                 # This is the first image in the scene

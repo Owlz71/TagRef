@@ -258,6 +258,22 @@ class ImportQualityPresetWidget(RadioGroup):
     )
 
 
+class ImportAutoTrimWidget(SingleCheckboxGroup):
+    TITLE = 'Auto-Trim Transparent Borders on Import:'
+    HELPTEXT = (
+        'Automatically crop empty transparent margins on newly imported/pasted '
+        'PNGs (non-destructive, can always restore via Crop).')
+    LABEL = 'Auto-trim transparent borders'
+    KEY = 'Import/auto_trim_transparent'
+
+
+class AutoSaveOnCloseWidget(SingleCheckboxGroup):
+    TITLE = 'Auto-save existing board on close:'
+    HELPTEXT = 'Automatically save changes to the current .trf file when closing TagRef.'
+    LABEL = 'Auto-save on close'
+    KEY = 'Save/auto_save_on_close'
+
+
 class ConfirmCloseUnsavedWidget(SingleCheckboxGroup):
     TITLE = 'Confirm when closing an unsaved file:'
     HELPTEXT = (
@@ -278,7 +294,8 @@ class SettingsDialog(QtWidgets.QDialog):
         misc_layout = QtWidgets.QGridLayout()
         misc.setLayout(misc_layout)
         misc_layout.addWidget(LanguageWidget(), 0, 0)
-        misc_layout.addWidget(ConfirmCloseUnsavedWidget(), 1, 0)
+        misc_layout.addWidget(AutoSaveOnCloseWidget(), 1, 0)
+        misc_layout.addWidget(ConfirmCloseUnsavedWidget(), 2, 0)
         tabs.addTab(misc, tr_ui('&Miscellaneous'))
 
         # Images & Items
@@ -299,6 +316,7 @@ class SettingsDialog(QtWidgets.QDialog):
         imp_layout.addWidget(ImportSizeThresholdWidget(), 0, 1)
         imp_layout.addWidget(ImportMaxOutputMBWidget(), 1, 0)
         imp_layout.addWidget(ImportQualityPresetWidget(), 1, 1)
+        imp_layout.addWidget(ImportAutoTrimWidget(), 2, 0, 1, 2)
         tabs.addTab(imp, tr_ui('&Import && Compression'))
 
         layout = QtWidgets.QVBoxLayout()

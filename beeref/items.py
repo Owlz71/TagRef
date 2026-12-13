@@ -415,6 +415,13 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
             return None
         return new_crop
 
+    def apply_auto_trim_if_enabled(self):
+        """Auto-trim transparent borders on newly imported images when enabled in settings."""
+        if self.settings.valueOrDefault('Import/auto_trim_transparent'):
+            new_crop = self.compute_trimmed_crop()
+            if new_crop is not None:
+                self.crop = new_crop
+
     @property
     def crop_handle_size(self):
         return self.fixed_length_for_viewport(self.CROP_HANDLE_SIZE)
@@ -537,17 +544,24 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
         if self.crop_mode:
             self.paint_debug(painter, option, widget)
 
-            # Darken image outside of cropped area
+            # 1. Draw full original image + darken area outside crop_temp
+            full_rect = QtCore.QRectF(0, 0, self.pixmap().width(), self.pixmap().height())
             painter.drawPixmap(0, 0, self.pixmap())
             path = QtWidgets.QGraphicsPixmapItem.shape(self)
             path.addRect(self.crop_temp)
-            color = QtGui.QColor(0, 0, 0)
-            color.setAlpha(100)
+            color = QtGui.QColor(0, 0, 0, 115)
             painter.setBrush(QtGui.QBrush(color))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawPath(path)
             painter.setBrush(QtGui.QBrush())
 
+            # 2. Outer dashed frame showing full ORIGINAL image bounds (clearly visible even for transparent PNGs)
+            orig_pen = QtGui.QPen(QtGui.QColor(180, 195, 215, 200), 1.5, Qt.PenStyle.DashLine)
+            orig_pen.setCosmetic(True)
+            painter.setPen(orig_pen)
+            painter.drawRect(full_rect)
+
+            # 3. Inner solid/dotted crop frame & handles
             for handle in self.crop_handles():
                 self.draw_crop_rect(painter, handle())
             self.draw_crop_rect(painter, self.crop_temp)
@@ -646,9 +660,8 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
                 self.crop_mode_event_start = event.pos()
                 self.crop_mode_move = edge
                 return
-        # Click not in handle, end cropping mode:
-        self.exit_crop_mode(
-            confirm=self.crop_temp.contains(event.pos()))
+        # Click not in handle: confirm & save crop (only Esc cancels)
+        self.exit_crop_mode(confirm=True)
 
     def ensure_point_within_crop_bounds(self, point, handle):
         """Returns the point, or the nearest point within the pixmap."""

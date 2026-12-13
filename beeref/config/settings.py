@@ -119,6 +119,10 @@ class BeeSettings(QtCore.QSettings):
             'validate': lambda x: x in ('zh_CN', 'en'),
             'post_save_callback': lambda val: settings_events.language_changed.emit(val),
         },
+        'Save/auto_save_on_close': {
+            'default': True,
+            'cast': lambda x: x if isinstance(x, bool) else str(x).lower() in ('1', 'true', 'yes'),
+        },
         'Save/confirm_close_unsaved': {
             'default': True,
             'cast': bool,
@@ -184,6 +188,10 @@ class BeeSettings(QtCore.QSettings):
         'Import/quality_preset': {
             'default': 'ultra',
             'validate': lambda x: x in ('ultra', 'high', 'compact', 'lossless'),
+        },
+        'Import/auto_trim_transparent': {
+            'default': True,
+            'cast': lambda x: x if isinstance(x, bool) else str(x).lower() in ('1', 'true', 'yes'),
         },
     }
 

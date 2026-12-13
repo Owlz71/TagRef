@@ -85,6 +85,7 @@ def load_images(filenames, pos, scene, worker):
             continue
 
         item = BeePixmapItem(img, filename)
+        item.apply_auto_trim_if_enabled()
         item.set_pos_center(pos)
         scene.add_item_later({'item': item, 'type': 'pixmap'}, selected=True)
         items.append(item)

@@ -525,7 +525,8 @@ class BeeGraphicsScene(QtWidgets.QGraphicsScene):
                     return
             if self.crop_item:
                 if item_at_pos != self.crop_item:
-                    self.cancel_crop_mode()
+                    # Clicking outside the image confirms & saves the crop (only Esc cancels)
+                    self.crop_item.exit_crop_mode(confirm=True)
                 else:
                     super().mousePressEvent(event)
                     return
