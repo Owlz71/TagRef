@@ -1003,14 +1003,29 @@ class BeeGraphicsView(MainControlsMixin,
         self.cancel_active_modes()
         clipboard = QtWidgets.QApplication.clipboard()
         items = self.scene.selectedItems(user_only=True)
+        if not items:
+            return
 
-        # At the moment, we can only copy one image to the global
-        # clipboard. (Later, we might create an image of the whole
-        # selection for external copying.)
-        items[0].copy_to_clipboard(clipboard)
-
-        # However, we can copy all items to the internal clipboard:
+        # Copy all items to the internal clipboard first:
         self.scene.copy_selection_to_internal_clipboard()
+
+        pixmap_items = [it for it in items if isinstance(it, BeePixmapItem)]
+        if pixmap_items:
+            from beeref.fileio.asset_store import export_images_for_clipboard
+            exported = export_images_for_clipboard(pixmap_items)
+            if exported:
+                mime = QtCore.QMimeData()
+                mime.setUrls([
+                    QtCore.QUrl.fromLocalFile(path) for path, _, _ in exported
+                ])
+                mime.setImageData(exported[0][1])
+                mime.setData('image/png', exported[0][2])
+                mime.setData(
+                    'beeref/items', QtCore.QByteArray.number(len(items)))
+                clipboard.setMimeData(mime)
+                return
+
+        items[0].copy_to_clipboard(clipboard)
 
         # We set a marker for ourselves in the global clipboard so
         # that we know to look up the internal clipboard when pasting:

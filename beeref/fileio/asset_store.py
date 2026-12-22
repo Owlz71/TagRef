@@ -9,10 +9,12 @@
   once in the global deduplicated blob pool, shared across all reference boards.
 """
 
+import datetime
 import hashlib
 import io
 import logging
 import os
+import re
 import sys
 import threading
 
@@ -253,3 +255,90 @@ def load_thumbnail_qimage(content_hash: str, pool_root: str = None) -> QtGui.QIm
     if os.path.exists(thumb_path):
         return QtGui.QImage(thumb_path)
     return QtGui.QImage()
+
+
+_ILLEGAL_WIN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def get_clipboard_export_dir(pool_root: str = None) -> str:
+    """Return staging directory for lossless PNG files copied to OS clipboard."""
+    root = get_pool_root(pool_root)
+    export_dir = os.path.join(root, '_clipboard_export')
+    os.makedirs(export_dir, exist_ok=True)
+    return export_dir
+
+
+def _sanitize_png_stem(raw_filename: str) -> str:
+    if not raw_filename:
+        return ''
+    # Handle URLs or paths cleanly
+    base = os.path.basename(str(raw_filename).split('?')[0].split('#')[0])
+    stem = os.path.splitext(base)[0]
+    stem = _ILLEGAL_WIN_CHARS.sub('_', stem).strip(' .')
+    return stem[:80]
+
+
+def export_images_for_clipboard(items, pool_root: str = None):
+    """Export selected BeePixmapItems as lossless full-resolution RGBA PNGs.
+
+    Returns a list of (file_path, qimage, png_qbytearray) tuples so callers can
+    populate QMimeData with file URLs (for Windows Explorer Ctrl+V paste),
+    lossless image/png bytes (preserving alpha), and QImage data simultaneously.
+    """
+    export_dir = get_clipboard_export_dir(pool_root=pool_root)
+
+    # Clear previous clipboard staging files so disk usage stays tiny
+    try:
+        for entry in os.listdir(export_dir):
+            if entry.lower().endswith('.png'):
+                try:
+                    os.remove(os.path.join(export_dir, entry))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+    ts = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    used_names = set()
+    results = []
+
+    for idx, item in enumerate(items, start=1):
+        pm = item.pixmap()
+        if pm.isNull():
+            continue
+        qimg = pm.toImage()
+        if qimg.isNull():
+            continue
+
+        # Encode lossless PNG once (preserves original pixel size & full alpha)
+        barray = QtCore.QByteArray()
+        buf = QtCore.QBuffer(barray)
+        buf.open(QtCore.QIODevice.OpenModeFlag.WriteOnly)
+        ok = qimg.save(buf, 'PNG')
+        buf.close()
+        if not ok or barray.isEmpty():
+            continue
+
+        stem = _sanitize_png_stem(getattr(item, 'filename', None))
+        if not stem:
+            stem = f'TagRef_{ts}_{idx}'
+
+        candidate = stem
+        suffix = 2
+        while candidate.lower() in used_names:
+            candidate = f'{stem}_{suffix}'
+            suffix += 1
+        used_names.add(candidate.lower())
+
+        file_path = os.path.join(export_dir, f'{candidate}.png')
+        try:
+            with open(file_path, 'wb') as f:
+                f.write(bytes(barray))
+        except OSError as exc:
+            logger.warning(f'Failed to write clipboard PNG {file_path}: {exc}')
+            continue
+
+        results.append((file_path, qimg, barray))
+
+    return results
+

@@ -359,7 +359,17 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
         return gamut
 
     def copy_to_clipboard(self, clipboard):
-        clipboard.setPixmap(self.pixmap())
+        from beeref.fileio.asset_store import export_images_for_clipboard
+        exported = export_images_for_clipboard([self])
+        if exported:
+            file_path, qimg, png_bytes = exported[0]
+            mime = QtCore.QMimeData()
+            mime.setUrls([QtCore.QUrl.fromLocalFile(file_path)])
+            mime.setImageData(qimg)
+            mime.setData('image/png', png_bytes)
+            clipboard.setMimeData(mime)
+        else:
+            clipboard.setPixmap(self.pixmap())
 
     def reset_crop(self):
         self.crop = QtCore.QRectF(

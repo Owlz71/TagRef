@@ -394,5 +394,61 @@ def test_import_compression_rules(qtbot, tmp_path):
         settings.setValue('Import/max_dimension', orig_max)
 
 
+def test_copy_image_creates_lossless_rgba_png_file_url(qtbot, tmp_path):
+    from PyQt6 import QtWidgets
+    # Build a 200x150 RGBA image with transparent corners and opaque center
+    qimg = QtGui.QImage(200, 150, QtGui.QImage.Format.Format_RGBA8888)
+    qimg.fill(QtGui.QColor(0, 0, 0, 0))
+    painter = QtGui.QPainter(qimg)
+    painter.fillRect(40, 30, 80, 60, QtGui.QColor(220, 60, 120, 255))
+    painter.end()
+
+    item1 = BeePixmapItem(qimg, filename='character_ref.jpg')
+    # Scale down on canvas and crop — copied PNG must still restore original 200x150 RGBA
+    item1.setScale(0.25)
+    item1.crop = QtCore.QRectF(40, 30, 80, 60)
+
+    item2 = BeePixmapItem(qimg, filename='character_ref.jpg')  # Same stem tests dedup
+
+    pool_root = str(tmp_path / 'pool')
+    exported = asset_store.export_images_for_clipboard([item1, item2], pool_root=pool_root)
+    assert len(exported) == 2
+
+    path1, _, _ = exported[0]
+    path2, _, _ = exported[1]
+    assert path1.endswith('character_ref.png')
+    assert path2.endswith('character_ref_2.png')
+    assert os.path.exists(path1) and os.path.exists(path2)
+
+    # Verify PNG preserves original 200x150 resolution and full alpha transparency
+    pil_out = Image.open(path1)
+    assert pil_out.format == 'PNG'
+    assert pil_out.size == (200, 150)
+    assert pil_out.mode == 'RGBA'
+    assert pil_out.getpixel((5, 5))[3] == 0        # transparent corner preserved
+    assert pil_out.getpixel((60, 50)) == (220, 60, 120, 255)  # opaque pixel lossless
+
+    # Verify view.on_action_copy sets file URL + image/png + beeref/items on OS clipboard
+    app = QtCore.QCoreApplication.instance()
+    win = QtWidgets.QMainWindow()
+    qtbot.addWidget(win)
+    view = BeeGraphicsView(app, parent=win)
+    win.setCentralWidget(view)
+    view.scene.addItem(item1)
+    item1.setSelected(True)
+    view.on_action_copy()
+
+    mime = QtWidgets.QApplication.clipboard().mimeData()
+    assert mime.hasUrls()
+    pasted_path = mime.urls()[0].toLocalFile()
+    assert pasted_path.lower().endswith('.png')
+    assert os.path.exists(pasted_path)
+    assert mime.hasFormat('image/png')
+    assert mime.hasFormat('beeref/items')
+    view._focus_clear_timer.stop()
+    view._alt_poll_timer.stop()
+
+
+
 
 
