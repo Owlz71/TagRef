@@ -62,6 +62,7 @@ class BeeGraphicsScene(QtWidgets.QGraphicsScene):
         self.tag_peek_phase = 0.0
         self.tag_idle_opacity = self.settings.valueOrDefault('Tags/idle_opacity') / 100.0
         self.show_all_tag_links = self.settings.valueOrDefault('Tags/show_all_links')
+        self.doc_tag_mode = bool(self.settings.valueOrDefault('Tags/doc_tag_mode'))
         self._last_canvas_bounds = QtCore.QRectF()
         self.clear()
         self._clear_ongoing = False
@@ -695,7 +696,10 @@ class BeeGraphicsScene(QtWidgets.QGraphicsScene):
 
         items = super().selectedItems()
         if user_only:
-            return list(filter(lambda i: hasattr(i, 'save_id'), items))
+            return list(filter(
+                lambda i: hasattr(i, 'save_id') or hasattr(i, 'original_save_id'),
+                items,
+            ))
         return items
 
     def items_by_type(self, itype):
@@ -896,13 +900,17 @@ class BeeGraphicsScene(QtWidgets.QGraphicsScene):
         if self._clear_ongoing:
             return
 
-        selected_tags = [
-            item for item in self.selectedItems(user_only=True)
-            if getattr(item, 'TYPE', None) == 'text' and getattr(item, 'is_tag', True)
-        ]
+        selected_tags = (
+            [] if self.doc_tag_mode else [
+                item for item in self.selectedItems(user_only=True)
+                if getattr(item, 'TYPE', None) == 'text' and getattr(item, 'is_tag', True)
+            ]
+        )
 
-        show_links = bool(self.show_all_tag_links) or (
-            self.focused_tag is not None and self.focused_tag.scene() is self
+        show_links = (not self.doc_tag_mode) and (
+            bool(self.show_all_tag_links) or (
+                self.focused_tag is not None and self.focused_tag.scene() is self
+            )
         )
         if not show_links and not self.focus_highlight_items and not selected_tags:
             return
@@ -910,7 +918,7 @@ class BeeGraphicsScene(QtWidgets.QGraphicsScene):
         painter.save()
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
 
-        # 1. Gentle dim on unrelated items during Ctrl+F search focus
+        # 1. Gentle dim on unrelated items + subtle highlight on matched items during Ctrl+F focus
         if self.focus_highlight_items and not self.tag_peek_active:
             dim_color = QtGui.QColor(18, 18, 20, 165)
             painter.setPen(Qt.PenStyle.NoPen)
@@ -918,6 +926,15 @@ class BeeGraphicsScene(QtWidgets.QGraphicsScene):
             for item in self.items():
                 if getattr(item, 'TYPE', None) in ('pixmap', 'text'):
                     if item not in self.focus_highlight_items:
+                        painter.drawRect(item.sceneBoundingRect())
+            if self.doc_tag_mode:
+                glow_pen = QtGui.QPen(
+                    QtGui.QColor(*COLORS['Scene:TagGlow']), 2.0, Qt.PenStyle.SolidLine)
+                glow_pen.setCosmetic(True)
+                painter.setPen(glow_pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                for item in self.focus_highlight_items:
+                    if item.scene() is self and not item.isSelected():
                         painter.drawRect(item.sceneBoundingRect())
 
         assoc = None

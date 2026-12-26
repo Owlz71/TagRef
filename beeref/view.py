@@ -31,6 +31,7 @@ from beeref import fileio
 from beeref.fileio.errors import IMG_LOADING_ERROR_MSG
 from beeref.fileio.export import exporter_registry, ImagesToDirectoryExporter
 from beeref import widgets
+from beeref.widgets.doc_tag_popover import DocNoteOverlay, DocTagModeBadge, DocTagPopover, UndoToast
 from beeref.widgets.tag_search import TagSearchOverlay
 from beeref.widgets.text_format_bar import TextFormatBar
 from beeref.items import BeePixmapItem, BeeTextItem
@@ -67,6 +68,8 @@ class BeeGraphicsView(MainControlsMixin,
         # FullViewportUpdate prevents any ghosting/tearing of dynamic canvas & Tag radius rings during drag
         self.setViewportUpdateMode(
             QtWidgets.QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
 
         self.undo_stack = QtGui.QUndoStack(self)
         self.undo_stack.setUndoLimit(100)
@@ -90,9 +93,18 @@ class BeeGraphicsView(MainControlsMixin,
         self.control_target = self
         self.init_main_controls(main_window=parent)
 
-        # Ctrl+F floating Tag search overlay, text format bar & smooth focus animation
+        # Ctrl+F floating Tag search overlay, text format bar, Document Tag popover & focus anim
         self.tag_search_overlay = TagSearchOverlay(self)
         self.text_format_bar = TextFormatBar(self)
+        self.doc_tag_popover = DocTagPopover(self)
+        self.doc_tag_mode_badge = DocTagModeBadge(self)
+        self.doc_note_overlay = DocNoteOverlay(self)
+        self.undo_toast = UndoToast(self)
+        self.doc_tag_mode_badge.exit_clicked.connect(
+            lambda: self.on_action_toggle_doc_tag_mode(False))
+        if self.scene.doc_tag_mode:
+            self.doc_tag_mode_badge.show()
+            self.doc_tag_mode_badge.reposition()
         self._focus_anim = None
         self._focus_clear_timer = QtCore.QTimer(self)
         self._focus_clear_timer.setSingleShot(True)
@@ -135,6 +147,8 @@ class BeeGraphicsView(MainControlsMixin,
             self.update_menu_and_actions()
 
     def cancel_active_modes(self):
+        if hasattr(self, 'doc_tag_popover') and self.doc_tag_popover.isVisible():
+            self.doc_tag_popover.commit_and_close()
         self.scene.cancel_active_modes()
         self.cancel_sample_color_mode()
         self.active_mode = None
@@ -175,6 +189,10 @@ class BeeGraphicsView(MainControlsMixin,
         self.recalc_scene_rect()
         if hasattr(self, 'text_format_bar') and self.text_format_bar.isVisible():
             self.text_format_bar.reposition()
+        if hasattr(self, 'doc_note_overlay') and self.doc_note_overlay.isVisible():
+            self.doc_note_overlay.reposition()
+        if hasattr(self, 'undo_toast') and self.undo_toast.isVisible():
+            self.undo_toast.reposition()
 
     def on_can_redo_changed(self, can_redo):
         self.actiongroup_set_enabled('active_when_can_redo', can_redo)
@@ -186,6 +204,44 @@ class BeeGraphicsView(MainControlsMixin,
         self.update_window_title()
 
     def on_context_menu(self, point):
+        if hasattr(self, 'doc_tag_popover') and self.doc_tag_popover.isVisible():
+            self.doc_tag_popover.commit_and_close()
+
+        # In Document Tag Mode, right-clicking an image pops up the floating Tag & Note editor
+        # (hold Shift+Right-Click or click empty canvas to open the standard context menu).
+        shift_held = bool(
+            QtWidgets.QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier
+        )
+        if self.scene.doc_tag_mode and not shift_held:
+            vp_pos = self.viewport().mapFrom(self, point)
+            hit_item = self.itemAt(vp_pos)
+            target_items = []
+            if isinstance(hit_item, BeePixmapItem):
+                selected_imgs = [
+                    it for it in self.scene.selectedItems(user_only=True)
+                    if isinstance(it, BeePixmapItem)
+                ]
+                if hit_item.isSelected() and len(selected_imgs) > 1:
+                    target_items = selected_imgs
+                else:
+                    self.scene.deselect_all_items()
+                    hit_item.setSelected(True)
+                    target_items = [hit_item]
+            elif hit_item is self.scene.multi_select_item:
+                selected_imgs = [
+                    it for it in self.scene.selectedItems(user_only=True)
+                    if isinstance(it, BeePixmapItem)
+                ]
+                if selected_imgs:
+                    target_items = selected_imgs
+
+            if target_items:
+                self.text_format_bar.hide()
+                if self.tag_search_overlay.isVisible():
+                    self.tag_search_overlay.close_overlay()
+                self.doc_tag_popover.open_for_items(target_items, point)
+                return
+
         self.context_menu.exec(self.mapToGlobal(point))
 
     def get_supported_image_formats(self, cls):
@@ -203,6 +259,13 @@ class BeeGraphicsView(MainControlsMixin,
     def clear_scene(self):
         logging.debug('Clearing scene...')
         self.cancel_active_modes()
+        if hasattr(self, 'text_format_bar'):
+            self.text_format_bar.hide()
+        if hasattr(self, 'tag_search_overlay') and self.tag_search_overlay.isVisible():
+            self.tag_search_overlay.close_overlay()
+        if hasattr(self, 'doc_note_overlay'):
+            self.doc_note_overlay.set_hovered_image(None)
+            self.doc_note_overlay.hide()
         self.scene.clear()
         self.undo_stack.clear()
         self.filename = None
@@ -256,6 +319,37 @@ class BeeGraphicsView(MainControlsMixin,
             'Are you sure you want to open a new scene?')
         if confirm:
             self.clear_scene()
+
+    def on_action_new_window(self):
+        """Launch a new independent TagRef window."""
+        import subprocess
+        import sys
+        if getattr(sys, 'frozen', False):
+            cmd = [sys.executable]
+        else:
+            cmd = [sys.executable, '-m', 'beeref']
+        try:
+            subprocess.Popen(cmd, cwd=os.getcwd())
+        except Exception as e:
+            logger.exception('Failed to launch new TagRef window: %s', e)
+            widgets.BeeNotification(self, f'无法打开新窗口：{e}')
+
+    def on_action_close_scene(self):
+        """Close the current board (auto-saving if enabled); if already empty, close window."""
+        if not self.scene.items() and not self.filename:
+            self.parent.close()
+            return
+        if self.tag_search_overlay.isVisible():
+            self.tag_search_overlay.close_overlay()
+        if not self.handle_close_save():
+            return
+        closed_path = self.filename
+        closed_name = os.path.basename(closed_path) if closed_path else None
+        if closed_path:
+            self.settings.update_recent_files(closed_path)
+        self.clear_scene()
+        if closed_name:
+            widgets.BeeNotification(self, f'已关闭画布：{closed_name}')
 
     def on_action_fit_scene(self):
         self.fit_rect(self.scene.itemsBoundingRect())
@@ -317,6 +411,41 @@ class BeeGraphicsView(MainControlsMixin,
         self.parent.create()
         apply_windows_dark_titlebar(self.parent)
         self.parent.show()
+
+    def on_action_toggle_doc_tag_mode(self, checked):
+        enabled = bool(checked)
+        self.scene.doc_tag_mode = enabled
+        self.settings.setValue('Tags/doc_tag_mode', enabled)
+        qaction = actions.actions['toggle_doc_tag_mode'].qaction
+        if qaction is not None and qaction.isChecked() != enabled:
+            qaction.blockSignals(True)
+            qaction.setChecked(enabled)
+            qaction.blockSignals(False)
+
+        # During __init__ -> build_menu_and_actions, UI overlays aren't created yet
+        if not hasattr(self, 'doc_tag_popover'):
+            return
+
+        if enabled:
+            if hasattr(self, '_ctrl_peek_anim_timer'):
+                self._stop_tag_peek()
+            self.doc_tag_mode_badge.show()
+            self.doc_tag_mode_badge.reposition()
+            self.doc_tag_mode_badge.raise_()
+            widgets.BeeNotification(
+                self, '已开启【文档标签模式】：右键点击图片即可添加标签与备注，Ctrl+F 可搜标签和描述')
+        else:
+            if self.doc_tag_popover.isVisible():
+                self.doc_tag_popover.commit_and_close()
+            self.doc_tag_mode_badge.hide()
+            widgets.BeeNotification(
+                self, '已退出文档标签模式，恢复常规画布 Tag 模式')
+
+        if hasattr(self, 'tag_search_overlay') and self.tag_search_overlay.isVisible():
+            self.tag_search_overlay.refresh_results()
+        if hasattr(self, 'doc_note_overlay'):
+            self.doc_note_overlay.sync()
+        self.scene._refresh_foreground()
 
     def on_action_search_tags(self):
         self.cancel_active_modes()
@@ -498,15 +627,31 @@ class BeeGraphicsView(MainControlsMixin,
         else:
             self.welcome_overlay.on_action_movewin_mode()
 
+    def show_undo_toast(self, message: str, seconds: int = None):
+        if hasattr(self, 'undo_toast'):
+            self.undo_toast.show_message(message, seconds=seconds)
+
     def on_action_undo(self):
         logger.debug('Undo: %s' % self.undo_stack.undoText())
-        self.cancel_active_modes()
+        if hasattr(self, 'undo_toast') and self.undo_toast.isVisible():
+            self.undo_toast.hide()
+        if not (hasattr(self, 'doc_tag_popover') and self.doc_tag_popover.isVisible()):
+            self.cancel_active_modes()
         self.undo_stack.undo()
+        if hasattr(self, 'doc_tag_popover') and self.doc_tag_popover.isVisible():
+            self.doc_tag_popover.sync_after_undo_redo()
+        if hasattr(self, 'doc_note_overlay'):
+            self.doc_note_overlay.sync()
 
     def on_action_redo(self):
         logger.debug('Redo: %s' % self.undo_stack.redoText())
-        self.cancel_active_modes()
+        if not (hasattr(self, 'doc_tag_popover') and self.doc_tag_popover.isVisible()):
+            self.cancel_active_modes()
         self.undo_stack.redo()
+        if hasattr(self, 'doc_tag_popover') and self.doc_tag_popover.isVisible():
+            self.doc_tag_popover.sync_after_undo_redo()
+        if hasattr(self, 'doc_note_overlay'):
+            self.doc_note_overlay.sync()
 
     def on_action_select_all(self):
         self.scene.select_all_items()
@@ -517,9 +662,12 @@ class BeeGraphicsView(MainControlsMixin,
     def on_action_delete_items(self):
         logger.debug('Deleting items...')
         self.cancel_active_modes()
-        self.undo_stack.push(
-            commands.DeleteItems(
-                self.scene, self.scene.selectedItems(user_only=True)))
+        items = self.scene.selectedItems(user_only=True)
+        if not items:
+            return
+        self.undo_stack.push(commands.DeleteItems(self.scene, items))
+        if hasattr(self, 'doc_note_overlay'):
+            self.doc_note_overlay.sync()
 
     def on_action_cut(self):
         logger.debug('Cutting items...')
@@ -577,6 +725,59 @@ class BeeGraphicsView(MainControlsMixin,
 
     def on_action_crop(self):
         self.scene.crop_items()
+
+    def on_action_annotate_image(self):
+        """Open PixPin-style inline annotation editor for the selected image (Ctrl+E)."""
+        self.cancel_active_modes()
+        selected = [
+            it for it in self.scene.selectedItems(user_only=True)
+            if isinstance(it, BeePixmapItem)
+        ]
+        if len(selected) != 1:
+            widgets.BeeNotification(self, '请先选中单张图片再按 Ctrl+E 编辑标注')
+            return
+        item = selected[0]
+        if item.pixmap().isNull():
+            return
+
+        from beeref.widgets.image_annotator import ImageAnnotatorDialog
+        orig_qimg = item.load_original_qimage() if item.has_original_backup() else None
+        dlg = ImageAnnotatorDialog(
+            item.pixmap().toImage(), original_qimage=orig_qimg, parent=self)
+        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            if dlg.canvas.annotations:
+                new_img = dlg.result_image()
+                self.undo_stack.push(commands.ReplacePixmap(item, new_img))
+                widgets.BeeNotification(self, '已保存图片标注（随时可还原编辑前原图）')
+            elif dlg.restored_to_original:
+                new_img = dlg.result_image()
+                self.undo_stack.push(
+                    commands.ReplacePixmap(item, new_img, restoring_original=True))
+                widgets.BeeNotification(self, '已还原为编辑前原图')
+
+    def on_action_restore_original_image(self):
+        """Restore selected annotated image(s) back to their un-annotated original."""
+        self.cancel_active_modes()
+        selected = [
+            it for it in self.scene.selectedItems(user_only=True)
+            if isinstance(it, BeePixmapItem)
+        ]
+        restored = 0
+        self.undo_stack.beginMacro('Restore Original Images')
+        for item in selected:
+            if not item.has_original_backup():
+                continue
+            orig_img = item.load_original_qimage()
+            if not orig_img.isNull():
+                self.undo_stack.push(
+                    commands.ReplacePixmap(item, orig_img, restoring_original=True))
+                restored += 1
+        self.undo_stack.endMacro()
+
+        if restored:
+            widgets.BeeNotification(self, f'已还原 {restored} 张图片为编辑前原图')
+        else:
+            widgets.BeeNotification(self, '所选图片未经过标注编辑或已是原图')
 
     def on_action_trim_transparent_selected(self):
         n = self.scene.trim_transparent_images(all_images=False)
@@ -845,7 +1046,9 @@ class BeeGraphicsView(MainControlsMixin,
 
         Returns True if the window is allowed to close, False if user canceled.
         """
-        # Commit any in-progress text edit or crop before saving
+        # Commit any in-progress text edit, crop, or document tag edit before saving
+        if hasattr(self, 'doc_tag_popover') and self.doc_tag_popover.isVisible():
+            self.doc_tag_popover.commit_and_close()
         if self.scene.edit_item is not None:
             self.scene.edit_item.exit_edit_mode(commit=True)
         if self.scene.crop_item is not None:
@@ -1032,20 +1235,87 @@ class BeeGraphicsView(MainControlsMixin,
         clipboard.mimeData().setData(
             'beeref/items', QtCore.QByteArray.number(len(items)))
 
+    def _extract_local_image_paths_from_mime(self, mime):
+        """Return list of existing local image file paths from clipboard URLs or path text.
+
+        Skips TagRef's own `_clipboard_export` staging folder so pasting an image
+        copied from another TagRef instance falls through to image data instead of
+        linking to a temporary staging file.
+        """
+        supported_exts = {
+            f'.{bytes(fmt).decode("ascii", errors="ignore").lower()}'
+            for fmt in QtGui.QImageReader.supportedImageFormats()
+        }
+
+        def _valid_local_image(raw_path: str):
+            if not raw_path:
+                return None
+            p = os.path.normpath(raw_path)
+            if '_clipboard_export' in p.replace('/', os.sep).split(os.sep):
+                return None
+            ext = os.path.splitext(p)[1].lower()
+            if ext in supported_exts and os.path.isfile(p):
+                return os.path.abspath(p)
+            return None
+
+        # 1) Standard OS file clipboard (Explorer Ctrl+C, PixPin copy file, etc.)
+        if mime.hasUrls():
+            paths = []
+            for url in mime.urls():
+                if url.isLocalFile():
+                    p = _valid_local_image(url.toLocalFile())
+                    if p:
+                        paths.append(p)
+            if paths:
+                return paths
+
+        # 2) Plain text containing local file path(s) or file:/// URI(s)
+        if mime.hasText():
+            raw_text = (mime.text() or '').strip()
+            if raw_text:
+                lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+                if lines:
+                    paths = []
+                    for ln in lines:
+                        cleaned = ln.strip().strip('"').strip("'")
+                        if cleaned.lower().startswith('file://'):
+                            local_p = QtCore.QUrl(cleaned).toLocalFile()
+                        else:
+                            local_p = cleaned
+                        p = _valid_local_image(local_p)
+                        if not p:
+                            paths = []
+                            break
+                        paths.append(p)
+                    if paths:
+                        return paths
+
+        return []
+
     def on_action_paste(self):
         self.cancel_active_modes()
         logger.debug('Pasting from clipboard...')
         clipboard = QtWidgets.QApplication.clipboard()
-        pos = self.mapToScene(self.mapFromGlobal(self.cursor().pos()))
+        vp_pos = self.mapFromGlobal(self.cursor().pos())
+        pos = self.mapToScene(vp_pos)
+        mime = clipboard.mimeData()
 
         # See if we need to look up the internal clipboard:
-        data = clipboard.mimeData().data('beeref/items')
+        data = mime.data('beeref/items') if mime is not None else QtCore.QByteArray()
         logger.debug(f'Custom data in clipboard: {data}')
         if data and self.scene.internal_clipboard:
             # Checking that internal clipboard exists since the user
             # may have opened a new scene since copying.
             self.scene.paste_from_internal_clipboard(pos)
             return
+
+        # Prefer local image file references (Explorer Ctrl+C, PixPin file URL / file:/// path)
+        # so TagRef links directly to the original file without duplicating bytes on disk!
+        if mime is not None:
+            local_paths = self._extract_local_image_paths_from_mime(mime)
+            if local_paths:
+                self.do_insert_images(local_paths, pos=vp_pos)
+                return
 
         img = clipboard.image()
         if not img.isNull():
@@ -1086,6 +1356,8 @@ class BeeGraphicsView(MainControlsMixin,
             actions.actions['grayscale'].qaction.setChecked(grayscale)
         if hasattr(self, 'text_format_bar'):
             self.text_format_bar.sync_to_selection()
+        if hasattr(self, 'doc_note_overlay'):
+            self.doc_note_overlay.sync()
         self.viewport().repaint()
 
     def on_cursor_changed(self, cursor):
@@ -1146,6 +1418,10 @@ class BeeGraphicsView(MainControlsMixin,
         self.recalc_scene_rect()
         if hasattr(self, 'text_format_bar') and self.text_format_bar.isVisible():
             self.text_format_bar.reposition()
+        if hasattr(self, 'doc_note_overlay') and self.doc_note_overlay.isVisible():
+            self.doc_note_overlay.reposition()
+        if hasattr(self, 'undo_toast') and self.undo_toast.isVisible():
+            self.undo_toast.reposition()
 
     def get_scale(self):
         return self.transform().m11()
@@ -1161,6 +1437,10 @@ class BeeGraphicsView(MainControlsMixin,
         vscroll.setValue(int(vscroll.value() + delta.y()))
         if hasattr(self, 'text_format_bar') and self.text_format_bar.isVisible():
             self.text_format_bar.reposition()
+        if hasattr(self, 'doc_note_overlay') and self.doc_note_overlay.isVisible():
+            self.doc_note_overlay.reposition()
+        if hasattr(self, 'undo_toast') and self.undo_toast.isVisible():
+            self.undo_toast.reposition()
 
     def zoom(self, delta, anchor):
         if not self.scene.items():
@@ -1253,6 +1533,8 @@ class BeeGraphicsView(MainControlsMixin,
             return
 
     def mousePressEvent(self, event):
+        if hasattr(self, 'doc_tag_popover') and self.doc_tag_popover.isVisible():
+            self.doc_tag_popover.commit_and_close()
         if self.tag_search_overlay.isVisible():
             self.tag_search_overlay.close_overlay()
         if self.scene.focus_highlight_items:
@@ -1337,6 +1619,13 @@ class BeeGraphicsView(MainControlsMixin,
         if self.mouseMoveEventMainControls(event):
             return
         super().mouseMoveEvent(event)
+        if hasattr(self, 'doc_note_overlay') and self.scene.doc_tag_mode:
+            if event.buttons() == Qt.MouseButton.NoButton:
+                hit = self.itemAt(event.pos())
+                self.doc_note_overlay.set_hovered_image(
+                    hit if isinstance(hit, BeePixmapItem) else None)
+            elif self.doc_note_overlay.isVisible():
+                self.doc_note_overlay.reposition()
 
     def mouseReleaseEvent(self, event):
         if self.active_mode == self.PAN_MODE:
@@ -1361,6 +1650,16 @@ class BeeGraphicsView(MainControlsMixin,
             self.tag_search_overlay.reposition()
         if hasattr(self, 'text_format_bar') and self.text_format_bar.isVisible():
             self.text_format_bar.reposition()
+        if hasattr(self, 'doc_note_overlay') and self.doc_note_overlay.isVisible():
+            self.doc_note_overlay.reposition()
+        if hasattr(self, 'undo_toast') and self.undo_toast.isVisible():
+            self.undo_toast.reposition()
+        if hasattr(self, 'doc_tag_mode_badge') and self.doc_tag_mode_badge.isVisible():
+            self.doc_tag_mode_badge.reposition()
+        if hasattr(self, 'doc_note_overlay') and self.doc_note_overlay.isVisible():
+            self.doc_note_overlay.reposition()
+        if hasattr(self, 'undo_toast') and self.undo_toast.isVisible():
+            self.undo_toast.reposition()
 
     def _is_alt_physically_down(self) -> bool:
         if sys.platform == 'win32':
@@ -1376,7 +1675,10 @@ class BeeGraphicsView(MainControlsMixin,
             if self.scene.tag_peek_active:
                 self._stop_tag_peek()
             return
-        if self.scene.edit_item is not None or self.tag_search_overlay.isVisible():
+        if (self.scene.doc_tag_mode
+                or self.scene.edit_item is not None
+                or self.tag_search_overlay.isVisible()
+                or self.doc_tag_popover.isVisible()):
             if self.scene.tag_peek_active:
                 self._stop_tag_peek()
             return
@@ -1387,7 +1689,10 @@ class BeeGraphicsView(MainControlsMixin,
             self._stop_tag_peek()
 
     def _start_tag_peek(self):
-        if self.scene.edit_item is not None or self.tag_search_overlay.isVisible():
+        if (self.scene.doc_tag_mode
+                or self.scene.edit_item is not None
+                or self.tag_search_overlay.isVisible()
+                or self.doc_tag_popover.isVisible()):
             return
         if not self.scene.tag_peek_active:
             self.scene.tag_peek_active = True
@@ -1406,8 +1711,9 @@ class BeeGraphicsView(MainControlsMixin,
         self.viewport().update()
 
     def _stop_tag_peek(self):
-        self._ctrl_peek_anim_timer.stop()
-        if self.scene.tag_peek_active:
+        if hasattr(self, '_ctrl_peek_anim_timer'):
+            self._ctrl_peek_anim_timer.stop()
+        if getattr(self.scene, 'tag_peek_active', False):
             self.scene.tag_peek_active = False
             self.scene.tag_peek_phase = 0.0
             self.viewport().update()
@@ -1416,8 +1722,10 @@ class BeeGraphicsView(MainControlsMixin,
         etype = event.type()
         if etype == QtCore.QEvent.Type.KeyPress:
             if (self.isVisible()
+                    and not self.scene.doc_tag_mode
                     and self.scene.edit_item is None
                     and not self.tag_search_overlay.isVisible()
+                    and not self.doc_tag_popover.isVisible()
                     and event.key() == Qt.Key.Key_Alt):
                 if not event.isAutoRepeat() and not self.scene.tag_peek_active:
                     self._start_tag_peek()
@@ -1441,18 +1749,31 @@ class BeeGraphicsView(MainControlsMixin,
             event.accept()
             return
 
-        # PureRef-style single-key shortcuts (only when NOT editing text / search)
+        # PureRef-style single-key shortcuts (only when NOT editing text / search / doc popover)
         if (self.scene.edit_item is None
                 and not self.tag_search_overlay.isVisible()
-                and event.modifiers() == Qt.KeyboardModifier.NoModifier):
-            if event.key() == Qt.Key.Key_T:
-                self.on_action_insert_text()
+                and not self.doc_tag_popover.isVisible()):
+            mods = event.modifiers()
+            key = event.key()
+            # Reliable Delete / Backspace handling (including numpad Del with KeypadModifier)
+            if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self.scene.has_selection():
+                self.on_action_delete_items()
                 event.accept()
                 return
-            if event.key() == Qt.Key.Key_Space:
-                self.on_action_focus_selection()
+            # Redo via Shift+Y (safe here since text inputs are not active)
+            if key == Qt.Key.Key_Y and mods == Qt.KeyboardModifier.ShiftModifier:
+                self.on_action_redo()
                 event.accept()
                 return
+            if mods == Qt.KeyboardModifier.NoModifier:
+                if key == Qt.Key.Key_T:
+                    self.on_action_insert_text()
+                    event.accept()
+                    return
+                if key == Qt.Key.Key_Space:
+                    self.on_action_focus_selection()
+                    event.accept()
+                    return
 
         super().keyPressEvent(event)
 
@@ -1464,3 +1785,8 @@ class BeeGraphicsView(MainControlsMixin,
     def focusOutEvent(self, event):
         self._stop_tag_peek()
         super().focusOutEvent(event)
+
+    def leaveEvent(self, event):
+        if hasattr(self, 'doc_note_overlay'):
+            self.doc_note_overlay.set_hovered_image(None)
+        super().leaveEvent(event)

@@ -37,7 +37,7 @@ def test_welcome_overlay_when_no_recent_files(qapp):
     view = BeeGraphicsView(qapp, parent)
     overlay = WelcomeOverlay(view)
     overlay.show()
-    assert overlay.layout.indexOf(overlay.files_widget) < 0
+    assert overlay.files_widget.isHidden()
 
 
 def test_recent_files_view_size_hint(qapp):
@@ -69,7 +69,7 @@ def test_welcome_overlay_when_recent_files(qapp):
     view = BeeGraphicsView(qapp, parent)
     overlay = WelcomeOverlay(view)
     overlay.show()
-    assert overlay.layout.indexOf(overlay.files_widget) == 0
+    assert not overlay.files_widget.isHidden()
 
 
 @patch('PyQt6.QtWidgets.QGraphicsView.mousePressEvent')

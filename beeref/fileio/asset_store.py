@@ -237,23 +237,44 @@ def store_pooled_image(qimg: QtGui.QImage, pool_root: str = None) -> str:
     return content_hash
 
 
+def _candidate_pool_roots(pool_root: str = None):
+    """Yield primary pool root first, then sibling dev/dist asset_pool fallbacks."""
+    primary = get_pool_root(pool_root)
+    yield primary
+    if pool_root:
+        return
+    app_root = get_app_root()
+    candidates = [
+        os.path.join(app_root, 'dist', 'TagRef', 'asset_pool'),
+        os.path.normpath(os.path.join(app_root, '..', '..', 'asset_pool')),
+    ]
+    seen = {os.path.normcase(os.path.abspath(primary))}
+    for cand in candidates:
+        norm = os.path.normcase(os.path.abspath(cand))
+        if norm not in seen and os.path.isdir(cand):
+            seen.add(norm)
+            yield cand
+
+
 def load_pooled_qimage(content_hash: str, pool_root: str = None) -> QtGui.QImage:
     if not content_hash:
         return QtGui.QImage()
-    root = get_pool_root(pool_root)
-    blob_path = _sharded_path(root, 'blobs', content_hash, 'webp')
-    if os.path.exists(blob_path):
-        return QtGui.QImage(blob_path)
+    for root in _candidate_pool_roots(pool_root):
+        shard = content_hash[:2] if len(content_hash) >= 2 else '00'
+        blob_path = os.path.join(root, 'blobs', shard, f'{content_hash}.webp')
+        if os.path.exists(blob_path):
+            return QtGui.QImage(blob_path)
     return QtGui.QImage()
 
 
 def load_thumbnail_qimage(content_hash: str, pool_root: str = None) -> QtGui.QImage:
     if not content_hash:
         return QtGui.QImage()
-    root = get_pool_root(pool_root)
-    thumb_path = _sharded_path(root, 'thumbs', content_hash, 'webp')
-    if os.path.exists(thumb_path):
-        return QtGui.QImage(thumb_path)
+    for root in _candidate_pool_roots(pool_root):
+        shard = content_hash[:2] if len(content_hash) >= 2 else '00'
+        thumb_path = os.path.join(root, 'thumbs', shard, f'{content_hash}.webp')
+        if os.path.exists(thumb_path):
+            return QtGui.QImage(thumb_path)
     return QtGui.QImage()
 
 
@@ -341,4 +362,141 @@ def export_images_for_clipboard(items, pool_root: str = None):
         results.append((file_path, qimg, barray))
 
     return results
+
+
+def _draw_cover_tile(painter: QtGui.QPainter, target: QtCore.QRect, qimg: QtGui.QImage):
+    """Draw qimg into target rect with aspect-fill (center crop) and smooth scaling."""
+    if qimg.isNull() or target.width() <= 0 or target.height() <= 0:
+        return
+    src_w, src_h = qimg.width(), qimg.height()
+    if src_w <= 0 or src_h <= 0:
+        return
+    scale = max(target.width() / src_w, target.height() / src_h)
+    crop_w = target.width() / scale
+    crop_h = target.height() / scale
+    sx = (src_w - crop_w) / 2.0
+    sy = (src_h - crop_h) / 2.0
+    src_rect = QtCore.QRectF(sx, sy, crop_w, crop_h)
+    painter.drawImage(QtCore.QRectF(target), qimg, src_rect)
+
+
+def get_board_preview_pixmap(
+    filepath: str,
+    width: int = 256,
+    height: int = 176,
+    pool_root: str = None,
+) -> QtGui.QPixmap:
+    """Return a fast cached thumbnail preview (up to 2x2 collage) for a .trf/.bee file."""
+    if not filepath or not os.path.isfile(filepath):
+        return QtGui.QPixmap()
+
+    root = get_pool_root(pool_root)
+    cache_dir = os.path.join(root, 'board_thumbs')
+    os.makedirs(cache_dir, exist_ok=True)
+    abs_path = os.path.abspath(filepath)
+    cache_key = hash_bytes_sha256(abs_path.lower().encode('utf-8'))[:24]
+    cache_path = os.path.join(cache_dir, f'{cache_key}.webp')
+
+    try:
+        src_mtime = os.path.getmtime(abs_path)
+        if os.path.isfile(cache_path) and os.path.getmtime(cache_path) >= src_mtime:
+            pm = QtGui.QPixmap(cache_path)
+            if not pm.isNull():
+                return pm
+    except OSError:
+        pass
+
+    ext = os.path.splitext(abs_path)[1].lower()
+    if ext not in ('.trf', '.pref', '.bee'):
+        return QtGui.QPixmap()
+
+    import json
+    import sqlite3
+
+    thumbs = []
+    conn = None
+    try:
+        conn = sqlite3.connect(f'file:{abs_path}?mode=ro', uri=True)
+        cur = conn.cursor()
+        rows = cur.execute(
+            'SELECT items.data, sqlar.data '
+            'FROM items LEFT JOIN sqlar ON sqlar.item_id = items.id '
+            'WHERE items.type = "pixmap" '
+            'ORDER BY items.z DESC LIMIT 6'
+        ).fetchall()
+        for raw_json, sqlar_blob in rows:
+            if len(thumbs) >= 4:
+                break
+            meta = json.loads(raw_json) if raw_json else {}
+            qimg = QtGui.QImage()
+            chash = meta.get('content_hash')
+            if chash:
+                qimg = load_thumbnail_qimage(chash, pool_root=pool_root)
+                if qimg.isNull():
+                    qimg = load_pooled_qimage(chash, pool_root=pool_root)
+            if qimg.isNull():
+                spath = meta.get('source_path') or meta.get('filename')
+                if spath and os.path.isfile(spath):
+                    reader = QtGui.QImageReader(spath)
+                    reader.setAutoTransform(True)
+                    sz = reader.size()
+                    if sz.isValid() and max(sz.width(), sz.height()) > 320:
+                        reader.setScaledSize(
+                            sz.scaled(320, 320, QtCore.Qt.AspectRatioMode.KeepAspectRatio)
+                        )
+                    qimg = reader.read()
+            if qimg.isNull() and sqlar_blob:
+                qimg.loadFromData(sqlar_blob)
+            if not qimg.isNull():
+                thumbs.append(qimg)
+    except Exception as exc:
+        logger.debug(f'Could not build board preview for {filepath}: {exc}')
+        return QtGui.QPixmap()
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    if not thumbs:
+        return QtGui.QPixmap()
+
+    canvas = QtGui.QImage(width, height, QtGui.QImage.Format.Format_ARGB32)
+    canvas.fill(QtGui.QColor('#18181B'))
+    painter = QtGui.QPainter(canvas)
+    painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
+
+    gap = 3
+    if len(thumbs) == 1:
+        _draw_cover_tile(painter, QtCore.QRect(0, 0, width, height), thumbs[0])
+    elif len(thumbs) == 2:
+        hw = (width - gap) // 2
+        _draw_cover_tile(painter, QtCore.QRect(0, 0, hw, height), thumbs[0])
+        _draw_cover_tile(painter, QtCore.QRect(hw + gap, 0, width - hw - gap, height), thumbs[1])
+    elif len(thumbs) == 3:
+        hw = (width - gap) // 2
+        hh = (height - gap) // 2
+        _draw_cover_tile(painter, QtCore.QRect(0, 0, hw, height), thumbs[0])
+        _draw_cover_tile(painter, QtCore.QRect(hw + gap, 0, width - hw - gap, hh), thumbs[1])
+        _draw_cover_tile(painter, QtCore.QRect(hw + gap, hh + gap, width - hw - gap, height - hh - gap), thumbs[2])
+    else:
+        hw = (width - gap) // 2
+        hh = (height - gap) // 2
+        _draw_cover_tile(painter, QtCore.QRect(0, 0, hw, hh), thumbs[0])
+        _draw_cover_tile(painter, QtCore.QRect(hw + gap, 0, width - hw - gap, hh), thumbs[1])
+        _draw_cover_tile(painter, QtCore.QRect(0, hh + gap, hw, height - hh - gap), thumbs[2])
+        _draw_cover_tile(painter, QtCore.QRect(hw + gap, hh + gap, width - hw - gap, height - hh - gap), thumbs[3])
+
+    painter.end()
+
+    try:
+        webp_bytes = encode_webp_bytes(canvas, quality=80)
+        if webp_bytes:
+            _atomic_write_once(cache_path, webp_bytes)
+    except Exception:
+        pass
+
+    return QtGui.QPixmap.fromImage(canvas)
+
 

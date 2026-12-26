@@ -20,11 +20,13 @@ menu_structure = [
         'menu': '&File',
         'items': [
             'new_scene',
+            'new_window',
             'open',
             {
                 'menu': 'Open &Recent',
                 'items': '_build_recent_files',
             },
+            'close_scene',
             MENU_SEPARATOR,
             'save',
             'save_as',
@@ -56,6 +58,8 @@ menu_structure = [
     {
         'menu': '&Tag',
         'items': [
+            'toggle_doc_tag_mode',
+            MENU_SEPARATOR,
             'search_tags',
             'select_tag_group',
             MENU_SEPARATOR,
@@ -123,6 +127,9 @@ menu_structure = [
     {
         'menu': '&Images',
         'items': [
+            'annotate_image',
+            'restore_original_image',
+            MENU_SEPARATOR,
             'trim_transparent_selected',
             'trim_transparent_all',
             MENU_SEPARATOR,

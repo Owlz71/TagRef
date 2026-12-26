@@ -124,7 +124,11 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
         )
         self.content_hash = kwargs.get('content_hash')
         self.storage_mode = kwargs.get('storage_mode')
+        self.orig_source_path = kwargs.get('orig_source_path')
+        self.orig_content_hash = kwargs.get('orig_content_hash')
         self.is_missing_source = False
+        self.doc_tags = list(kwargs.get('doc_tags') or [])
+        self.doc_note = str(kwargs.get('doc_note') or '')
         self.reset_crop()
         logger.debug(f'Initialized {self}')
         self.is_image = True
@@ -145,10 +149,16 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
         item.source_path = item.source_path or data.get('source_path')
         item.content_hash = item.content_hash or data.get('content_hash')
         item.storage_mode = item.storage_mode or data.get('storage_mode')
+        item.orig_source_path = item.orig_source_path or data.get('orig_source_path')
+        item.orig_content_hash = item.orig_content_hash or data.get('orig_content_hash')
         if 'crop' in data:
             item.crop = QtCore.QRectF(*data['crop'])
         item.setOpacity(data.get('opacity', 1))
         item.grayscale = data.get('grayscale', False)
+        raw_doc_tags = data.get('doc_tags')
+        if isinstance(raw_doc_tags, list):
+            item.doc_tags = [str(t).strip() for t in raw_doc_tags if str(t).strip()]
+        item.doc_note = str(data.get('doc_note') or '')
         return item
 
     def __str__(self):
@@ -249,6 +259,14 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
             data['content_hash'] = self.content_hash
         if self.storage_mode:
             data['storage_mode'] = self.storage_mode
+        if self.orig_source_path:
+            data['orig_source_path'] = self.orig_source_path
+        if self.orig_content_hash:
+            data['orig_content_hash'] = self.orig_content_hash
+        if self.doc_tags:
+            data['doc_tags'] = list(self.doc_tags)
+        if self.doc_note:
+            data['doc_note'] = self.doc_note
         return data
 
     def get_filename_for_export(self, imgformat, save_id_default=None):
@@ -310,6 +328,8 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
         item.source_path = self.source_path
         item.content_hash = self.content_hash
         item.storage_mode = self.storage_mode
+        item.orig_source_path = self.orig_source_path
+        item.orig_content_hash = self.orig_content_hash
         item.is_missing_source = self.is_missing_source
         item.setPixmap(self.pixmap())
         item.setPos(self.pos())
@@ -321,6 +341,8 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
         if self.flip() == -1:
             item.do_flip()
         item.crop = self.crop
+        item.doc_tags = list(self.doc_tags)
+        item.doc_note = self.doc_note
         return item
 
     @cached_property
@@ -370,6 +392,23 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
             clipboard.setMimeData(mime)
         else:
             clipboard.setPixmap(self.pixmap())
+
+    def has_original_backup(self) -> bool:
+        return bool(self.orig_source_path or self.orig_content_hash)
+
+    def load_original_qimage(self, pool_root: str = None) -> QtGui.QImage:
+        """Load the un-annotated original image from disk or asset_pool backup."""
+        if self.orig_source_path and os.path.isfile(self.orig_source_path):
+            from beeref.fileio.image import exif_rotated_image
+            img = exif_rotated_image(self.orig_source_path)
+            if not img.isNull():
+                return img
+        if self.orig_content_hash:
+            from beeref.fileio import asset_store
+            img = asset_store.load_pooled_qimage(self.orig_content_hash, pool_root=pool_root)
+            if not img.isNull():
+                return img
+        return QtGui.QImage()
 
     def reset_crop(self):
         self.crop = QtCore.QRectF(

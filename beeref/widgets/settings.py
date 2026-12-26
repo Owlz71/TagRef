@@ -283,6 +283,78 @@ class ConfirmCloseUnsavedWidget(SingleCheckboxGroup):
     KEY = 'Save/confirm_close_unsaved'
 
 
+class RecentTagsMaxCountWidget(IntegerGroup):
+    TITLE = 'Recent Tags Max Count:'
+    HELPTEXT = (
+        'Maximum number of recently used document tags kept and shown in the '
+        'popup (1-100).')
+    KEY = 'Tags/recent_max_count'
+    MIN = 1
+    MAX = 100
+
+
+class RecentTagsMaxRowsWidget(IntegerGroup):
+    TITLE = 'Recent Tags Visible Rows (before scroll):'
+    HELPTEXT = (
+        'Maximum visible rows in the recent tags box; extra tags scroll '
+        'inside it (1-12).')
+    KEY = 'Tags/recent_max_rows'
+    MIN = 1
+    MAX = 12
+
+
+class UndoToastSecondsWidget(IntegerGroup):
+    TITLE = 'Undo Toast Duration (seconds):'
+    HELPTEXT = (
+        'How many seconds the clickable Undo popup stays visible after '
+        'deleting a tag (1-15).')
+    KEY = 'Tags/undo_toast_seconds'
+    MIN = 1
+    MAX = 15
+
+
+class DefaultTagRadiusWidget(IntegerGroup):
+    TITLE = 'Default Tag Proximity Radius (px):'
+    HELPTEXT = (
+        'Default adsorption radius used when creating new canvas Tags '
+        '(120-50000).')
+    KEY = 'Tags/default_radius'
+    MIN = 120
+    MAX = 50000
+
+
+class CanvasTagIdleOpacityWidget(IntegerGroup):
+    TITLE = 'Canvas Tag Idle Opacity (%):'
+    HELPTEXT = (
+        'Opacity of canvas Tags when Alt is not held '
+        '(0 = hidden, 100 = always visible).')
+    KEY = 'Tags/idle_opacity'
+    MIN = 0
+    MAX = 100
+
+
+class DocNoteIdleOpacityWidget(IntegerGroup):
+    TITLE = 'Document Note Idle Opacity (%):'
+    HELPTEXT = (
+        'Opacity of floating note caption above images before hovering the '
+        'note text (0-100).')
+    KEY = 'Tags/doc_note_opacity'
+    MIN = 0
+    MAX = 100
+
+
+class DocNotePositionWidget(RadioGroup):
+    TITLE = 'Document Note Position:'
+    HELPTEXT = 'Where the floating note caption appears relative to the image.'
+    KEY = 'Tags/doc_note_position'
+    OPTIONS = (
+        ('top_out', 'Outside Top', 'Outside Top'),
+        ('bottom_out', 'Outside Bottom', 'Outside Bottom'),
+        ('top_in', 'Inside Top', 'Inside Top'),
+        ('bottom_in', 'Inside Bottom', 'Inside Bottom'),
+    )
+
+
 class SettingsDialog(QtWidgets.QDialog):
     def __init__(self, parent):
         super().__init__(parent)
@@ -318,6 +390,19 @@ class SettingsDialog(QtWidgets.QDialog):
         imp_layout.addWidget(ImportQualityPresetWidget(), 1, 1)
         imp_layout.addWidget(ImportAutoTrimWidget(), 2, 0, 1, 2)
         tabs.addTab(imp, tr_ui('&Import && Compression'))
+
+        # Tags & Notes rules
+        tags_tab = QtWidgets.QWidget()
+        tags_layout = QtWidgets.QGridLayout()
+        tags_tab.setLayout(tags_layout)
+        tags_layout.addWidget(RecentTagsMaxCountWidget(), 0, 0)
+        tags_layout.addWidget(RecentTagsMaxRowsWidget(), 0, 1)
+        tags_layout.addWidget(UndoToastSecondsWidget(), 1, 0)
+        tags_layout.addWidget(DefaultTagRadiusWidget(), 1, 1)
+        tags_layout.addWidget(CanvasTagIdleOpacityWidget(), 2, 0)
+        tags_layout.addWidget(DocNoteIdleOpacityWidget(), 2, 1)
+        tags_layout.addWidget(DocNotePositionWidget(), 3, 0, 1, 2)
+        tabs.addTab(tags_tab, tr_ui('&Tags && Notes'))
 
         layout = QtWidgets.QVBoxLayout()
         self.setLayout(layout)

@@ -166,6 +166,62 @@ class BeeSettings(QtCore.QSettings):
             'default': False,
             'cast': lambda x: x if isinstance(x, bool) else str(x).lower() in ('1', 'true', 'yes'),
         },
+        'Tags/doc_tag_mode': {
+            'default': False,
+            'cast': lambda x: x if isinstance(x, bool) else str(x).lower() in ('1', 'true', 'yes'),
+        },
+        'Tags/recent_doc_tags': {
+            'default': '[]',
+            'cast': str,
+        },
+        'Tags/all_doc_tags': {
+            'default': '[]',
+            'cast': str,
+        },
+        'Tags/doc_tag_categories': {
+            'default': '["感觉", "默认"]',
+            'cast': str,
+        },
+        'Tags/doc_tag_category_rules': {
+            'default': '{"感觉": ["感"]}',
+            'cast': str,
+        },
+        'Tags/doc_tag_parent_map': {
+            'default': '{}',
+            'cast': str,
+        },
+        'Tags/doc_tag_pinned_category': {
+            'default': '感觉',
+            'cast': str,
+        },
+        'Tags/doc_tag_pinned_by_file': {
+            'default': '{}',
+            'cast': str,
+        },
+        'Tags/doc_note_opacity': {
+            'default': 58,
+            'cast': int,
+            'validate': lambda x: 0 <= x <= 100,
+        },
+        'Tags/doc_note_position': {
+            'default': 'top_out',
+            'validate': lambda x: x in ('top_out', 'bottom_out', 'top_in', 'bottom_in'),
+        },
+        'Tags/recent_max_count': {
+            'default': 28,
+            'cast': int,
+            'validate': lambda x: 1 <= x <= 100,
+        },
+        'Tags/recent_max_rows': {
+            'default': 5,
+            'cast': int,
+            'validate': lambda x: 1 <= x <= 12,
+        },
+        'Tags/undo_toast_seconds': {
+            'default': 3,
+            'cast': int,
+            'validate': lambda x: 1 <= x <= 15,
+        },
         'Storage/mode': {
             'default': 'linked',
             'validate': lambda x: x in ('linked', 'embedded'),
@@ -278,16 +334,19 @@ class BeeSettings(QtCore.QSettings):
 
     def update_recent_files(self, filename):
         filename = os.path.abspath(filename)
-        values = self.get_recent_files()
-        if filename in values:
-            values.remove(filename)
+        norm = os.path.normcase(filename)
+        values = [
+            f for f in self.get_recent_files()
+            if f and os.path.normcase(os.path.abspath(f)) != norm
+        ]
         values.insert(0, filename)
 
         self.beginWriteArray('RecentFiles')
-        for i, filename in enumerate(values[:10]):
+        for i, fname in enumerate(values[:10]):
             self.setArrayIndex(i)
-            self.setValue('path', filename)
+            self.setValue('path', fname)
         self.endArray()
+        self.sync()
 
     def get_recent_files(self, existing_only=False):
         values = []

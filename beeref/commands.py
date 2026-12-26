@@ -365,3 +365,145 @@ class ToggleGrayscale(QtGui.QUndoCommand):
     def undo(self):
         for item, grayscale in zip(self.items, self.old_grayscales):
             item.grayscale = grayscale
+
+
+class SetDocTagMetadata(QtGui.QUndoCommand):
+    """Update per-image document tags/notes and optionally recent_doc_tags (Undo/Redo)."""
+
+    def __init__(
+        self,
+        changes,
+        old_recent=None,
+        new_recent=None,
+        old_all_tags=None,
+        new_all_tags=None,
+        settings=None,
+        label='Edit Document Tags',
+    ):
+        """changes: list of (item, old_tags, new_tags, old_note, new_note)."""
+        super().__init__(label)
+        self.changes = [
+            (item, list(ot), list(nt), str(on), str(nn))
+            for item, ot, nt, on, nn in changes
+        ]
+        self.old_recent = list(old_recent) if old_recent is not None else None
+        self.new_recent = list(new_recent) if new_recent is not None else None
+        self.old_all_tags = list(old_all_tags) if old_all_tags is not None else None
+        self.new_all_tags = list(new_all_tags) if new_all_tags is not None else None
+        self.settings = settings
+
+    def redo(self):
+        for item, _, new_tags, _, new_note in self.changes:
+            item.doc_tags = list(new_tags)
+            item.doc_note = new_note
+        if self.new_recent is not None:
+            from beeref.tags import set_recent_doc_tags
+            set_recent_doc_tags(self.new_recent, settings=self.settings)
+        if self.new_all_tags is not None:
+            from beeref.tags import _save_stored_all_doc_tags
+            _save_stored_all_doc_tags(self.new_all_tags, settings=self.settings)
+
+    def undo(self):
+        for item, old_tags, _, old_note, _ in self.changes:
+            item.doc_tags = list(old_tags)
+            item.doc_note = old_note
+        if self.old_recent is not None:
+            from beeref.tags import set_recent_doc_tags
+            set_recent_doc_tags(self.old_recent, settings=self.settings)
+        if self.old_all_tags is not None:
+            from beeref.tags import _save_stored_all_doc_tags
+            _save_stored_all_doc_tags(self.old_all_tags, settings=self.settings)
+
+
+class ReplacePixmap(QtGui.QUndoCommand):
+    """Replace a BeePixmapItem's pixmap (e.g. after PixPin-style annotation).
+
+    Automatically preserves the un-annotated original in `orig_source_path` /
+    `orig_content_hash` so the user can restore the original image even after
+    saving and reopening the .trf file.
+    """
+
+    def __init__(
+        self,
+        item,
+        new_qimage: QtGui.QImage,
+        restoring_original: bool = False,
+        pool_root: str = None,
+    ):
+        super().__init__('Restore Original Image' if restoring_original else 'Annotate Image')
+        self.item = item
+        self.restoring_original = restoring_original
+        self.old_pixmap = QtGui.QPixmap(item.pixmap())
+        self.new_pixmap = QtGui.QPixmap.fromImage(new_qimage)
+        self.old_crop = QtCore.QRectF(item.crop)
+        self.old_source_path = item.source_path
+        self.old_content_hash = item.content_hash
+        self.old_storage_mode = item.storage_mode
+        self.old_save_id = item.save_id
+        self.old_orig_source_path = getattr(item, 'orig_source_path', None)
+        self.old_orig_content_hash = getattr(item, 'orig_content_hash', None)
+
+        if restoring_original:
+            self.new_source_path = self.old_orig_source_path
+            self.new_content_hash = self.old_orig_content_hash
+            self.new_storage_mode = 'linked' if self.old_orig_source_path else (
+                'pooled' if self.old_orig_content_hash else None
+            )
+            self.new_orig_source_path = None
+            self.new_orig_content_hash = None
+        else:
+            # First time annotating this image -> record original backup hash/path
+            orig_sp = self.old_orig_source_path or self.old_source_path
+            orig_ch = self.old_orig_content_hash or self.old_content_hash
+            if not orig_ch:
+                try:
+                    from beeref.fileio import asset_store
+                    orig_ch = asset_store.store_pooled_image(
+                        self.old_pixmap.toImage(), pool_root=pool_root
+                    )
+                except Exception:
+                    orig_ch = None
+            self.new_source_path = None
+            self.new_content_hash = None
+            self.new_storage_mode = None
+            self.new_orig_source_path = orig_sp
+            self.new_orig_content_hash = orig_ch
+
+    def _apply(
+        self, pm, source_path, content_hash, storage_mode, save_id,
+        orig_source_path, orig_content_hash,
+    ):
+        was_gray = self.item.grayscale
+        self.item.setPixmap(pm)
+        self.item.crop = QtCore.QRectF(self.old_crop)
+        self.item.source_path = source_path
+        self.item.content_hash = content_hash
+        self.item.storage_mode = storage_mode
+        self.item.save_id = save_id
+        self.item.orig_source_path = orig_source_path
+        self.item.orig_content_hash = orig_content_hash
+        if was_gray:
+            self.item.grayscale = True
+        self.item.update()
+
+    def redo(self):
+        self._apply(
+            self.new_pixmap,
+            self.new_source_path,
+            self.new_content_hash,
+            self.new_storage_mode,
+            None,
+            self.new_orig_source_path,
+            self.new_orig_content_hash,
+        )
+
+    def undo(self):
+        self._apply(
+            self.old_pixmap,
+            self.old_source_path,
+            self.old_content_hash,
+            self.old_storage_mode,
+            self.old_save_id,
+            self.old_orig_source_path,
+            self.old_orig_content_hash,
+        )

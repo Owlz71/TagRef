@@ -172,6 +172,14 @@ actions = ActionList([
         callback='on_action_insert_text',
     ),
     Action(
+        id='toggle_doc_tag_mode',
+        text='&Document Tag Mode',
+        shortcuts=['Ctrl+D'],
+        checkable=True,
+        settings='Tags/doc_tag_mode',
+        callback='on_action_toggle_doc_tag_mode',
+    ),
+    Action(
         id='search_tags',
         text='&Search Tags...',
         shortcuts=['Ctrl+F'],
@@ -211,7 +219,7 @@ actions = ActionList([
     Action(
         id='redo',
         text='&Redo',
-        shortcuts=['Ctrl+Shift+Z'],
+        shortcuts=['Ctrl+Shift+Z', 'Ctrl+Y'],
         callback='on_action_redo',
         group='active_when_can_redo',
     ),
@@ -350,6 +358,19 @@ actions = ActionList([
         group='active_when_single_image',
     ),
     Action(
+        id='annotate_image',
+        text='&Annotate / Edit Image...',
+        shortcuts=['Ctrl+E'],
+        callback='on_action_annotate_image',
+        group='active_when_single_image',
+    ),
+    Action(
+        id='restore_original_image',
+        text='&Restore Original Image',
+        callback='on_action_restore_original_image',
+        group='active_when_selection',
+    ),
+    Action(
         id='trim_transparent_selected',
         text='Auto-Trim Transparent (Selected)',
         callback='on_action_trim_transparent_selected',
@@ -380,6 +401,18 @@ actions = ActionList([
         text='&New Scene',
         shortcuts=['Ctrl+N'],
         callback='on_action_new_scene',
+    ),
+    Action(
+        id='new_window',
+        text='New &Window',
+        shortcuts=['Ctrl+Shift+N'],
+        callback='on_action_new_window',
+    ),
+    Action(
+        id='close_scene',
+        text='&Close Board',
+        shortcuts=['Ctrl+W'],
+        callback='on_action_close_scene',
     ),
     Action(
         id='fit_scene',

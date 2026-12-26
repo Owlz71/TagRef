@@ -1,12 +1,25 @@
 # This file is part of PureTagRef (based on BeeRef).
 # Licensed under GPLv3.
 
-"""PureRef-style Ctrl+F floating Tag search & canvas focus overlay."""
+"""PureRef-style Ctrl+F floating Tag search & canvas focus overlay.
+
+Supports both:
+- Spatial Tag Mode (default): proximity radius tags on the canvas.
+- Document Tag Mode: per-image manual tags (with FlowLayout quick filter pills)
+  and freeform notes/descriptions.
+"""
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 from PyQt6.QtCore import Qt
 
-from beeref.tags import search_tags
+from beeref.tags import (
+    DocImageMatch,
+    DocTagGroupMatch,
+    get_scene_doc_tag_counts,
+    search_doc_tags,
+    search_tags,
+)
+from beeref.widgets.doc_tag_popover import FlowLayout
 
 
 class ThumbnailButton(QtWidgets.QPushButton):
@@ -17,7 +30,11 @@ class ThumbnailButton(QtWidgets.QPushButton):
         self.image_item = image_item
         self.setFixedSize(46, 46)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip(getattr(image_item, 'filename', None) or '点击定位此图片')
+        tip = getattr(image_item, 'filename', None) or '点击定位此图片'
+        note = str(getattr(image_item, 'doc_note', '') or '').strip()
+        if note:
+            tip = f'{tip}\n备注：{note[:120]}'
+        self.setToolTip(tip)
         self.setStyleSheet("""
             QPushButton {
                 background-color: #1A1A1A;
@@ -45,7 +62,7 @@ class TagResultCard(QtWidgets.QFrame):
     """A single matched Tag entry showing title, count badge, and thumbnails."""
 
     clicked = QtCore.pyqtSignal(object)
-    image_clicked = QtCore.pyqtSignal(object, object)  # (tag, image_item)
+    image_clicked = QtCore.pyqtSignal(object, object)  # (tag_or_none, image_item)
 
     def __init__(self, match, selected=False, parent=None):
         super().__init__(parent)
@@ -61,7 +78,12 @@ class TagResultCard(QtWidgets.QFrame):
         header = QtWidgets.QHBoxLayout()
         header.setSpacing(8)
 
-        title = QtWidgets.QLabel(f'# {match.text}', self)
+        label_text = (
+            match.tag_name if isinstance(match, DocTagGroupMatch) else match.text
+        )
+        focus_tag = None if isinstance(match, DocTagGroupMatch) else match.tag
+
+        title = QtWidgets.QLabel(f'# {label_text}', self)
         title.setStyleSheet(
             'background: transparent; color: #EFEFEF; font-weight: 600; font-size: 13px;')
         title.setWordWrap(False)
@@ -82,11 +104,11 @@ class TagResultCard(QtWidgets.QFrame):
         if match.images:
             thumbs_row = QtWidgets.QHBoxLayout()
             thumbs_row.setSpacing(5)
-            max_thumbs = 7
+            max_thumbs = 8
             for img in match.images[:max_thumbs]:
                 btn = ThumbnailButton(img, self)
                 btn.clicked.connect(
-                    lambda checked=False, t=match.tag, im=img: self.image_clicked.emit(t, im))
+                    lambda checked=False, t=focus_tag, im=img: self.image_clicked.emit(t, im))
                 thumbs_row.addWidget(btn)
             if len(match.images) > max_thumbs:
                 more = QtWidgets.QLabel(f'+{len(match.images) - max_thumbs}', self)
@@ -120,6 +142,88 @@ class TagResultCard(QtWidgets.QFrame):
                     border-radius: 6px;
                 }
                 QFrame#TagResultCard:hover {
+                    background-color: #2C2E33;
+                    border: 1px solid #4C6B8A;
+                }
+            """)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.match)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class DocImageResultCard(QtWidgets.QFrame):
+    """Result card for an image matched by its note/description or multi-tag query."""
+
+    clicked = QtCore.pyqtSignal(object)
+
+    def __init__(self, match: DocImageMatch, selected=False, parent=None):
+        super().__init__(parent)
+        self.match = match
+        self._selected = selected
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setObjectName('DocImageResultCard')
+
+        row = QtWidgets.QHBoxLayout(self)
+        row.setContentsMargins(10, 8, 10, 8)
+        row.setSpacing(10)
+
+        thumb = ThumbnailButton(match.image, self)
+        thumb.clicked.connect(lambda checked=False: self.clicked.emit(self.match))
+        row.addWidget(thumb, 0, Qt.AlignmentFlag.AlignTop)
+
+        info = QtWidgets.QVBoxLayout()
+        info.setContentsMargins(0, 0, 0, 0)
+        info.setSpacing(4)
+
+        if match.tags:
+            tags_str = '  '.join(f'#{t}' for t in match.tags[:6])
+            if len(match.tags) > 6:
+                tags_str += f'  +{len(match.tags) - 6}'
+            tags_lbl = QtWidgets.QLabel(tags_str, self)
+            tags_lbl.setStyleSheet(
+                'background: transparent; color: #7FC4FA; font-size: 12px; font-weight: 600;')
+            tags_lbl.setWordWrap(True)
+            info.addWidget(tags_lbl)
+
+        if match.note:
+            snippet = match.note.replace('\n', ' ')
+            if len(snippet) > 90:
+                snippet = snippet[:90] + '…'
+            note_lbl = QtWidgets.QLabel(f'备注：{snippet}', self)
+            note_lbl.setStyleSheet(
+                'background: transparent; color: #D4D4D8; font-size: 12px;')
+            note_lbl.setWordWrap(True)
+            info.addWidget(note_lbl)
+
+        row.addLayout(info, 1)
+        self._apply_style()
+
+    def set_selected(self, selected: bool):
+        if self._selected != selected:
+            self._selected = selected
+            self._apply_style()
+
+    def _apply_style(self):
+        if self._selected:
+            self.setStyleSheet("""
+                QFrame#DocImageResultCard {
+                    background-color: #2A3F55;
+                    border: 1px solid #52A8F2;
+                    border-radius: 6px;
+                }
+            """)
+        else:
+            self.setStyleSheet("""
+                QFrame#DocImageResultCard {
+                    background-color: #252527;
+                    border: 1px solid #353538;
+                    border-radius: 6px;
+                }
+                QFrame#DocImageResultCard:hover {
                     background-color: #2C2E33;
                     border: 1px solid #4C6B8A;
                 }
@@ -205,6 +309,13 @@ class TagSearchOverlay(QtWidgets.QFrame):
         top_row.addWidget(close_btn)
         main_layout.addLayout(top_row)
 
+        # Quick-filter tag pills bar (Document Tag Mode only)
+        self.doc_pills_container = QtWidgets.QWidget(self)
+        self.doc_pills_container.setStyleSheet('background: transparent;')
+        self.doc_pills_flow = FlowLayout(self.doc_pills_container, margin=0, h_spacing=6, v_spacing=5)
+        self.doc_pills_container.hide()
+        main_layout.addWidget(self.doc_pills_container)
+
         # Scrollable list of matched Tag cards
         self.scroll_area = QtWidgets.QScrollArea(self)
         self.scroll_area.setWidgetResizable(True)
@@ -221,13 +332,13 @@ class TagSearchOverlay(QtWidgets.QFrame):
         self.scroll_area.setWidget(self.results_container)
         main_layout.addWidget(self.scroll_area)
 
-        # Footer controls: default/unified radius & show all links toggle
+        # Footer controls: default/unified radius & show all links toggle (spatial mode only)
         footer = QtWidgets.QHBoxLayout()
         footer.setSpacing(6)
 
-        dist_lbl = QtWidgets.QLabel('半径:', self)
-        dist_lbl.setStyleSheet('background: transparent; color: #9E9E9E; font-size: 12px;')
-        footer.addWidget(dist_lbl)
+        self.dist_lbl = QtWidgets.QLabel('半径:', self)
+        self.dist_lbl.setStyleSheet('background: transparent; color: #9E9E9E; font-size: 12px;')
+        footer.addWidget(self.dist_lbl)
 
         self.dist_spin = QtWidgets.QSpinBox(self)
         self.dist_spin.setRange(120, 50000)
@@ -237,10 +348,10 @@ class TagSearchOverlay(QtWidgets.QFrame):
         self.dist_spin.valueChanged.connect(self._on_distance_changed)
         footer.addWidget(self.dist_spin)
 
-        apply_all_btn = QtWidgets.QPushButton('应用到全部Tag', self)
-        apply_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        apply_all_btn.setToolTip('将画布上所有已有 Tag 的半径统一设为左侧数值，并作为新建文字的默认半径')
-        apply_all_btn.setStyleSheet("""
+        self.apply_all_btn = QtWidgets.QPushButton('应用到全部Tag', self)
+        self.apply_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.apply_all_btn.setToolTip('将画布上所有已有 Tag 的半径统一设为左侧数值，并作为新建文字的默认半径')
+        self.apply_all_btn.setStyleSheet("""
             QPushButton {
                 background-color: #2B4B6B;
                 color: #EAEAEA;
@@ -255,13 +366,19 @@ class TagSearchOverlay(QtWidgets.QFrame):
                 border-color: #52A8F2;
             }
         """)
-        apply_all_btn.clicked.connect(self._on_apply_all_radius)
-        footer.addWidget(apply_all_btn)
+        self.apply_all_btn.clicked.connect(self._on_apply_all_radius)
+        footer.addWidget(self.apply_all_btn)
 
         self.show_links_cb = QtWidgets.QCheckBox('全部连线', self)
         self.show_links_cb.setStyleSheet('background: transparent; color: #BDBDBD; font-size: 12px;')
         self.show_links_cb.toggled.connect(self._on_toggle_all_links)
         footer.addWidget(self.show_links_cb)
+
+        self.doc_mode_hint_lbl = QtWidgets.QLabel('文档标签模式（支持搜索标签与备注描述）', self)
+        self.doc_mode_hint_lbl.setStyleSheet(
+            'background: transparent; color: #7BB8EC; font-size: 11px;')
+        self.doc_mode_hint_lbl.hide()
+        footer.addWidget(self.doc_mode_hint_lbl)
 
         footer.addStretch(1)
 
@@ -272,16 +389,34 @@ class TagSearchOverlay(QtWidgets.QFrame):
         main_layout.addLayout(footer)
         self.hide()
 
-    def open_overlay(self):
-        # Sync controls with current settings
-        dist = int(self.view.settings.valueOrDefault('Tags/default_radius'))
-        self.dist_spin.blockSignals(True)
-        self.dist_spin.setValue(dist)
-        self.dist_spin.blockSignals(False)
+    def _is_doc_mode(self) -> bool:
+        return bool(getattr(self.view.scene, 'doc_tag_mode', False))
 
-        self.show_links_cb.blockSignals(True)
-        self.show_links_cb.setChecked(bool(self.view.scene.show_all_tag_links))
-        self.show_links_cb.blockSignals(False)
+    def _sync_mode_ui(self):
+        doc_mode = self._is_doc_mode()
+        for w in (self.dist_lbl, self.dist_spin, self.apply_all_btn, self.show_links_cb):
+            w.setVisible(not doc_mode)
+        self.doc_mode_hint_lbl.setVisible(doc_mode)
+
+        if doc_mode:
+            self.search_input.setPlaceholderText(
+                '搜索图片标签或备注描述...  (↑↓ 切换 · Enter 定位 · Shift+Enter 选中整组 · Esc 关闭)')
+        else:
+            self.search_input.setPlaceholderText(
+                '搜索文字 Tag...  (↑↓ 切换 · Enter 定位 · Shift+Enter 选中整组 · Esc 关闭)')
+            self.doc_pills_container.hide()
+
+    def open_overlay(self):
+        self._sync_mode_ui()
+        if not self._is_doc_mode():
+            dist = int(self.view.settings.valueOrDefault('Tags/default_radius'))
+            self.dist_spin.blockSignals(True)
+            self.dist_spin.setValue(dist)
+            self.dist_spin.blockSignals(False)
+
+            self.show_links_cb.blockSignals(True)
+            self.show_links_cb.setChecked(bool(self.view.scene.show_all_tag_links))
+            self.show_links_cb.blockSignals(False)
 
         self.reposition()
         self.show()
@@ -296,7 +431,7 @@ class TagSearchOverlay(QtWidgets.QFrame):
 
     def reposition(self):
         parent_w = self.view.width()
-        w = min(540, max(320, parent_w - 40))
+        w = min(560, max(320, parent_w - 40))
         self.setFixedWidth(w)
         self.adjustSize()
         x = max(10, (parent_w - w) // 2)
@@ -314,6 +449,67 @@ class TagSearchOverlay(QtWidgets.QFrame):
         self.view.settings.setValue('Tags/show_all_links', bool(checked))
         self.view.scene.update()
 
+    def _on_doc_pill_clicked(self, tag_name: str):
+        cur = self.search_input.text().strip()
+        if cur.lower() == tag_name.lower():
+            self.search_input.clear()
+        else:
+            self.search_input.setText(tag_name)
+        self.search_input.setFocus()
+
+    def _rebuild_doc_pills(self, query: str):
+        self.doc_pills_flow.clear_widgets()
+        tag_counts = get_scene_doc_tag_counts(self.view.scene)
+        if not tag_counts:
+            self.doc_pills_container.hide()
+            return
+
+        q_lower = (query or '').strip().lower()
+        for tag_name, count in tag_counts[:24]:
+            is_cur = (q_lower == tag_name.lower())
+            btn = QtWidgets.QPushButton(f'# {tag_name} ({count})', self.doc_pills_container)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            if is_cur:
+                btn.setStyleSheet("""
+                    QPushButton {
+                        background-color: #2B5B8A;
+                        color: #FFFFFF;
+                        border: 1px solid #52A8F2;
+                        border-radius: 10px;
+                        padding: 2px 9px;
+                        font-size: 11px;
+                        min-height: 18px;
+                    }
+                """)
+            else:
+                btn.setStyleSheet("""
+                    QPushButton {
+                        background-color: #23252A;
+                        color: #C8CDD6;
+                        border: 1px solid #3A3D46;
+                        border-radius: 10px;
+                        padding: 2px 9px;
+                        font-size: 11px;
+                        min-height: 18px;
+                    }
+                    QPushButton:hover {
+                        background-color: #2E3B4B;
+                        border-color: #52A8F2;
+                        color: #FFFFFF;
+                    }
+                """)
+            btn.clicked.connect(lambda checked=False, t=tag_name: self._on_doc_pill_clicked(t))
+            btn.ensurePolished()
+            btn.adjustSize()
+            btn.show()
+            self.doc_pills_flow.addWidget(btn)
+
+        self.doc_pills_container.show()
+        pills_w = max(280, self.width() - 24)
+        ph = self.doc_pills_flow.heightForWidth(pills_w)
+        self.doc_pills_container.setFixedHeight(max(24, ph))
+        self.doc_pills_container.updateGeometry()
+
     def _clear_cards(self):
         while self.results_layout.count():
             item = self.results_layout.takeAt(0)
@@ -323,13 +519,21 @@ class TagSearchOverlay(QtWidgets.QFrame):
         self.cards = []
 
     def refresh_results(self):
+        self._sync_mode_ui()
         self._clear_cards()
         query = self.search_input.text()
+
+        if self._is_doc_mode():
+            self._refresh_doc_results(query)
+        else:
+            self._refresh_spatial_results(query)
+
+    def _refresh_spatial_results(self, query: str):
         self.matches = search_tags(self.view.scene, query)
 
         if not self.matches:
             empty = QtWidgets.QLabel(
-                '未找到匹配的文字 Tag（按 Ctrl+T 在画布上添加 Tag）', self)
+                '未找到匹配的文字 Tag（按 T 在画布上添加 Tag）', self)
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setStyleSheet(
                 'background: transparent; color: #888888; padding: 18px 8px; font-size: 12px;')
@@ -353,9 +557,68 @@ class TagSearchOverlay(QtWidgets.QFrame):
         total_imgs = sum(len(m.images) for m in self.matches)
         self.status_lbl.setText(f'{len(self.matches)} 个 Tag · {total_imgs} 张关联图')
 
-        # Dynamic height so short result lists stay compact
         est_height = sum(100 if m.images else 46 for m in self.matches[:4]) + 14
         self.scroll_area.setFixedHeight(min(340, max(72, est_height)))
+        self.adjustSize()
+
+    def _refresh_doc_results(self, query: str):
+        self._rebuild_doc_pills(query)
+        tag_groups, image_matches = search_doc_tags(self.view.scene, query)
+        self.matches = list(tag_groups) + list(image_matches)
+
+        if not self.matches:
+            empty = QtWidgets.QLabel(
+                '未找到匹配的标签或备注（右键点击任意图片即可添加标签和备注）', self)
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setStyleSheet(
+                'background: transparent; color: #888888; padding: 18px 8px; font-size: 12px;')
+            self.results_layout.addWidget(empty)
+            self.results_layout.addStretch(1)
+            self.current_index = -1
+            self.status_lbl.setText('0 条匹配')
+            self.scroll_area.setFixedHeight(64)
+            self.adjustSize()
+            return
+
+        self.current_index = 0
+        idx = 0
+        for group in tag_groups:
+            card = TagResultCard(group, selected=(idx == 0), parent=self.results_container)
+            card.clicked.connect(lambda m=group: self._focus_match(m, select_group=False))
+            card.image_clicked.connect(self._focus_single_image)
+            self.results_layout.addWidget(card)
+            self.cards.append(card)
+            idx += 1
+
+        if image_matches:
+            if tag_groups:
+                sep_lbl = QtWidgets.QLabel('备注 / 描述匹配的图片', self.results_container)
+                sep_lbl.setStyleSheet(
+                    'background: transparent; color: #8E949F; font-size: 11px; padding: 4px 2px 0px 2px;')
+                self.results_layout.addWidget(sep_lbl)
+            for im_match in image_matches:
+                card = DocImageResultCard(
+                    im_match, selected=(idx == 0), parent=self.results_container)
+                card.clicked.connect(lambda m=im_match: self._focus_match(m, select_group=False))
+                self.results_layout.addWidget(card)
+                self.cards.append(card)
+                idx += 1
+
+        self.results_layout.addStretch(1)
+
+        unique_imgs = set()
+        for g in tag_groups:
+            unique_imgs.update(g.images)
+        for im in image_matches:
+            unique_imgs.add(im.image)
+        self.status_lbl.setText(
+            f'{len(tag_groups)} 个标签 · {len(unique_imgs)} 张匹配图')
+
+        est_height = 0
+        for g in tag_groups[:3]:
+            est_height += 100 if g.images else 46
+        est_height += min(3, len(image_matches)) * 72 + 16
+        self.scroll_area.setFixedHeight(min(340, max(76, est_height)))
         self.adjustSize()
 
     def _set_selected_index(self, new_index: int):
@@ -369,6 +632,32 @@ class TagSearchOverlay(QtWidgets.QFrame):
         self.scroll_area.ensureWidgetVisible(self.cards[self.current_index])
 
     def _focus_match(self, match, select_group=False):
+        if isinstance(match, DocImageMatch):
+            if select_group:
+                self.view.scene.deselect_all_items()
+                match.image.setSelected(True)
+            self.view.smooth_focus_rect(
+                match.image.sceneBoundingRect(),
+                focus_tag=None,
+                highlight_items=[match.image],
+            )
+            self.close_overlay()
+            return
+
+        if isinstance(match, DocTagGroupMatch):
+            if select_group:
+                self.view.scene.deselect_all_items()
+                for im in match.images:
+                    im.setSelected(True)
+            self.view.smooth_focus_rect(
+                match.group_rect,
+                focus_tag=None,
+                highlight_items=match.images,
+            )
+            self.close_overlay()
+            return
+
+        # Spatial TagSearchMatch
         if select_group:
             self.view.scene.select_tag_group(match.tag)
         self.view.smooth_focus_rect(
