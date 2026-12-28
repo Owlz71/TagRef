@@ -374,7 +374,7 @@ class TagSearchOverlay(QtWidgets.QFrame):
         self.show_links_cb.toggled.connect(self._on_toggle_all_links)
         footer.addWidget(self.show_links_cb)
 
-        self.doc_mode_hint_lbl = QtWidgets.QLabel('文档标签模式（支持搜索标签与备注描述）', self)
+        self.doc_mode_hint_lbl = QtWidgets.QLabel('通用搜索（含图片标签、备注与画布文字 Tag）', self)
         self.doc_mode_hint_lbl.setStyleSheet(
             'background: transparent; color: #7BB8EC; font-size: 11px;')
         self.doc_mode_hint_lbl.hide()
@@ -398,13 +398,8 @@ class TagSearchOverlay(QtWidgets.QFrame):
             w.setVisible(not doc_mode)
         self.doc_mode_hint_lbl.setVisible(doc_mode)
 
-        if doc_mode:
-            self.search_input.setPlaceholderText(
-                '搜索图片标签或备注描述...  (↑↓ 切换 · Enter 定位 · Shift+Enter 选中整组 · Esc 关闭)')
-        else:
-            self.search_input.setPlaceholderText(
-                '搜索文字 Tag...  (↑↓ 切换 · Enter 定位 · Shift+Enter 选中整组 · Esc 关闭)')
-            self.doc_pills_container.hide()
+        self.search_input.setPlaceholderText(
+            '搜索全部 Tag / 备注描述...  (↑↓ 切换 · Enter 定位 · Shift+Enter 选中整组 · Esc 关闭)')
 
     def open_overlay(self):
         self._sync_mode_ui()
@@ -518,57 +513,48 @@ class TagSearchOverlay(QtWidgets.QFrame):
                 widget.deleteLater()
         self.cards = []
 
+    def _add_section_header(self, text: str):
+        sep_lbl = QtWidgets.QLabel(text, self.results_container)
+        sep_lbl.setStyleSheet(
+            'background: transparent; color: #8E949F; font-size: 11px; padding: 4px 2px 0px 2px;')
+        self.results_layout.addWidget(sep_lbl)
+
     def refresh_results(self):
         self._sync_mode_ui()
         self._clear_cards()
         query = self.search_input.text()
+        self._refresh_unified_results(query)
 
-        if self._is_doc_mode():
-            self._refresh_doc_results(query)
-        else:
-            self._refresh_spatial_results(query)
-
-    def _refresh_spatial_results(self, query: str):
-        self.matches = search_tags(self.view.scene, query)
-
-        if not self.matches:
-            empty = QtWidgets.QLabel(
-                '未找到匹配的文字 Tag（按 T 在画布上添加 Tag）', self)
-            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            empty.setStyleSheet(
-                'background: transparent; color: #888888; padding: 18px 8px; font-size: 12px;')
-            self.results_layout.addWidget(empty)
-            self.results_layout.addStretch(1)
-            self.current_index = -1
-            self.status_lbl.setText('0 个 Tag')
-            self.scroll_area.setFixedHeight(64)
-            self.adjustSize()
-            return
-
-        self.current_index = 0
-        for idx, match in enumerate(self.matches):
-            card = TagResultCard(match, selected=(idx == 0), parent=self.results_container)
-            card.clicked.connect(lambda m=match: self._focus_match(m, select_group=False))
-            card.image_clicked.connect(self._focus_single_image)
-            self.results_layout.addWidget(card)
-            self.cards.append(card)
-        self.results_layout.addStretch(1)
-
-        total_imgs = sum(len(m.images) for m in self.matches)
-        self.status_lbl.setText(f'{len(self.matches)} 个 Tag · {total_imgs} 张关联图')
-
-        est_height = sum(100 if m.images else 46 for m in self.matches[:4]) + 14
-        self.scroll_area.setFixedHeight(min(340, max(72, est_height)))
-        self.adjustSize()
-
-    def _refresh_doc_results(self, query: str):
+    def _refresh_unified_results(self, query: str):
+        """Universal search across BOTH spatial canvas Tags and Document Tags/Notes."""
+        doc_mode = self._is_doc_mode()
         self._rebuild_doc_pills(query)
-        tag_groups, image_matches = search_doc_tags(self.view.scene, query)
-        self.matches = list(tag_groups) + list(image_matches)
+
+        spatial_matches = search_tags(self.view.scene, query)
+        doc_tag_groups, doc_image_matches = search_doc_tags(self.view.scene, query)
+
+        # Build ordered sections (current mode's primary tag type first)
+        if doc_mode:
+            sections = [
+                ('doc_tags', '图片文档标签', doc_tag_groups),
+                ('doc_notes', '备注 / 描述匹配的图片', doc_image_matches),
+                ('spatial', '画布文字 Tag', spatial_matches),
+            ]
+        else:
+            sections = [
+                ('spatial', '画布文字 Tag', spatial_matches),
+                ('doc_tags', '图片文档标签', doc_tag_groups),
+                ('doc_notes', '备注 / 描述匹配的图片', doc_image_matches),
+            ]
+
+        non_empty_sections = [(k, title, items) for k, title, items in sections if items]
+        self.matches = []
+        for _, _, items in non_empty_sections:
+            self.matches.extend(items)
 
         if not self.matches:
             empty = QtWidgets.QLabel(
-                '未找到匹配的标签或备注（右键点击任意图片即可添加标签和备注）', self)
+                '未找到匹配的 Tag 或备注（按 T 添加画布 Tag，或在文档模式下右键图片打标）', self)
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setStyleSheet(
                 'background: transparent; color: #888888; padding: 18px 8px; font-size: 12px;')
@@ -580,44 +566,48 @@ class TagSearchOverlay(QtWidgets.QFrame):
             self.adjustSize()
             return
 
+        show_headers = len(non_empty_sections) > 1
         self.current_index = 0
         idx = 0
-        for group in tag_groups:
-            card = TagResultCard(group, selected=(idx == 0), parent=self.results_container)
-            card.clicked.connect(lambda m=group: self._focus_match(m, select_group=False))
-            card.image_clicked.connect(self._focus_single_image)
-            self.results_layout.addWidget(card)
-            self.cards.append(card)
-            idx += 1
-
-        if image_matches:
-            if tag_groups:
-                sep_lbl = QtWidgets.QLabel('备注 / 描述匹配的图片', self.results_container)
-                sep_lbl.setStyleSheet(
-                    'background: transparent; color: #8E949F; font-size: 11px; padding: 4px 2px 0px 2px;')
-                self.results_layout.addWidget(sep_lbl)
-            for im_match in image_matches:
-                card = DocImageResultCard(
-                    im_match, selected=(idx == 0), parent=self.results_container)
-                card.clicked.connect(lambda m=im_match: self._focus_match(m, select_group=False))
+        for sec_key, sec_title, items in non_empty_sections:
+            if show_headers:
+                self._add_section_header(sec_title)
+            for match in items:
+                if sec_key == 'doc_notes':
+                    card = DocImageResultCard(
+                        match, selected=(idx == 0), parent=self.results_container)
+                    card.clicked.connect(lambda m=match: self._focus_match(m, select_group=False))
+                else:
+                    card = TagResultCard(
+                        match, selected=(idx == 0), parent=self.results_container)
+                    card.clicked.connect(lambda m=match: self._focus_match(m, select_group=False))
+                    card.image_clicked.connect(self._focus_single_image)
                 self.results_layout.addWidget(card)
                 self.cards.append(card)
                 idx += 1
 
         self.results_layout.addStretch(1)
 
+        total_tags = len(spatial_matches) + len(doc_tag_groups)
         unique_imgs = set()
-        for g in tag_groups:
+        for m in spatial_matches:
+            unique_imgs.update(m.images)
+        for g in doc_tag_groups:
             unique_imgs.update(g.images)
-        for im in image_matches:
+        for im in doc_image_matches:
             unique_imgs.add(im.image)
-        self.status_lbl.setText(
-            f'{len(tag_groups)} 个标签 · {len(unique_imgs)} 张匹配图')
+        self.status_lbl.setText(f'{total_tags} 个 Tag · {len(unique_imgs)} 张匹配图')
 
         est_height = 0
-        for g in tag_groups[:3]:
-            est_height += 100 if g.images else 46
-        est_height += min(3, len(image_matches)) * 72 + 16
+        for sec_key, _, items in non_empty_sections:
+            if show_headers:
+                est_height += 24
+            for m in items[:3]:
+                if sec_key == 'doc_notes':
+                    est_height += 72
+                else:
+                    est_height += 100 if m.images else 46
+        est_height += 16
         self.scroll_area.setFixedHeight(min(340, max(76, est_height)))
         self.adjustSize()
 

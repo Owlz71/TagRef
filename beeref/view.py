@@ -173,6 +173,14 @@ class BeeGraphicsView(MainControlsMixin,
             title = f'{name}{clean} - {constants.APPNAME}'
         self.parent.setWindowTitle(title)
 
+    def _has_active_overlay(self) -> bool:
+        return bool(
+            (hasattr(self, 'doc_tag_popover') and self.doc_tag_popover.isVisible())
+            or (hasattr(self, 'tag_search_overlay') and self.tag_search_overlay.isVisible())
+            or (hasattr(self, 'text_format_bar') and self.text_format_bar.isVisible())
+            or QtWidgets.QApplication.activeModalWidget() is not None
+        )
+
     def on_scene_changed(self, region):
         if not self.scene.items():
             logger.debug('No items in scene')
@@ -182,9 +190,11 @@ class BeeGraphicsView(MainControlsMixin,
             self.welcome_overlay.show()
             self.actiongroup_set_enabled('active_when_items_in_scene', False)
         else:
-            self.setFocus()
-            self.welcome_overlay.clearFocus()
-            self.welcome_overlay.hide()
+            if self.welcome_overlay.isVisible():
+                self.welcome_overlay.clearFocus()
+                self.welcome_overlay.hide()
+            if not self._has_active_overlay() and not self.hasFocus():
+                self.setFocus()
             self.actiongroup_set_enabled('active_when_items_in_scene', True)
         self.recalc_scene_rect()
         if hasattr(self, 'text_format_bar') and self.text_format_bar.isVisible():

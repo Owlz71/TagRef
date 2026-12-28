@@ -62,6 +62,14 @@ def load_image(path):
     except URLError as e:
         logger.debug(f'Downloading image failed: {e.reason}')
     else:
+        if imgdata[:6] in (b'GIF87a', b'GIF89a'):
+            from beeref.fileio import asset_store
+            chash = asset_store.hash_bytes_sha256(imgdata)
+            root = asset_store.get_pool_root()
+            gif_path = asset_store._sharded_path(root, 'blobs', chash, 'gif')
+            asset_store._atomic_write_once(gif_path, imgdata)
+            img = exif_rotated_image(gif_path)
+            return (img, gif_path)
         with tempfile.TemporaryDirectory() as tmp:
             fname = os.path.join(tmp, 'img')
             with open(fname, 'wb') as f:

@@ -421,9 +421,8 @@ class DocNoteOverlay(QtWidgets.QFrame):
         layout.setSpacing(0)
 
         self.text_lbl = QtWidgets.QLabel('', self)
-        self.text_lbl.setWordWrap(True)
+        self.text_lbl.setWordWrap(False)
         self.text_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.text_lbl.setMaximumWidth(420)
         self.text_lbl.setStyleSheet(
             'background: transparent; color: #EAECEF; font-size: 13px; font-weight: 500;')
         layout.addWidget(self.text_lbl)
@@ -503,15 +502,34 @@ class DocNoteOverlay(QtWidgets.QFrame):
     def reposition(self):
         if self._target_item is None or self._target_item.scene() is not self.view.scene:
             return
-        self.text_lbl.adjustSize()
-        self.adjustSize()
+        self.text_lbl.ensurePolished()
+        txt = self.text_lbl.text() or ''
+        lines = txt.splitlines() or ['']
+        fm = QtGui.QFontMetrics(self.text_lbl.font())
+        natural_w = max((fm.horizontalAdvance(ln) for ln in lines), default=0) + 12
+        vw = max(200, self.view.width())
+        max_lbl_w = max(320, min(int(vw * 0.72), vw - 48))
+
+        if natural_w <= max_lbl_w:
+            self.text_lbl.setWordWrap(False)
+            lbl_w = max(40, natural_w)
+            self.text_lbl.setFixedWidth(lbl_w)
+            lbl_h = self.text_lbl.sizeHint().height()
+        else:
+            self.text_lbl.setWordWrap(True)
+            lbl_w = max_lbl_w
+            self.text_lbl.setFixedWidth(lbl_w)
+            lbl_h = max(self.text_lbl.sizeHint().height(), self.text_lbl.heightForWidth(lbl_w))
+
+        self.text_lbl.setFixedHeight(lbl_h)
+        w = lbl_w + 24
+        h = lbl_h + 14
+        self.resize(w, h)
 
         rect = self._target_item.sceneBoundingRect()
         top_vp = self.view.mapFromScene(QtCore.QPointF(rect.center().x(), rect.top()))
         bot_vp = self.view.mapFromScene(QtCore.QPointF(rect.center().x(), rect.bottom()))
 
-        w = self.width()
-        h = self.height()
         x = int(top_vp.x() - w / 2)
         pos_mode = self._note_position
         if pos_mode == 'bottom_out':
@@ -523,7 +541,6 @@ class DocNoteOverlay(QtWidgets.QFrame):
         else:  # 'top_out'
             y = int(top_vp.y() - h - 10)
 
-        vw = self.view.width()
         vh = self.view.height()
         x = max(10, min(x, max(10, vw - w - 10)))
         if y < 10:
@@ -1785,7 +1802,7 @@ class DocTagPopover(QtWidgets.QFrame):
         root.addWidget(self.note_opacity_widget)
 
         self.note_edit = QtWidgets.QPlainTextEdit(self)
-        self.note_edit.setPlaceholderText('记录这张图的描述、感想、关卡/剧情要点（Enter 完成 · Shift+Enter 换行）...')
+        self.note_edit.setPlaceholderText('记录这张图的描述、感想、关卡/剧情要点（Enter 换行 · Ctrl+Enter 完成）...')
         self.note_edit.setFixedHeight(78)
         self.note_edit.setStyleSheet("""
             QPlainTextEdit {
@@ -1833,7 +1850,9 @@ class DocTagPopover(QtWidgets.QFrame):
 
         footer.addStretch(1)
 
-        done_btn = QtWidgets.QPushButton('完成 (Enter)', self)
+        done_btn = QtWidgets.QPushButton('完成 (Ctrl+Enter)', self)
+        done_btn.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Fixed)
         done_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         done_btn.setStyleSheet("""
             QPushButton {
@@ -2254,8 +2273,7 @@ class DocTagPopover(QtWidgets.QFrame):
         return True
 
     def _on_input_return(self):
-        if not self._consume_input_text():
-            self.commit_and_close()
+        self._consume_input_text()
 
     def _on_note_display_toggled(self, checked: bool):
         self.note_display_toggle_btn.setText('显示设置 ▾' if checked else '显示设置 ▸')
@@ -2483,13 +2501,8 @@ class DocTagPopover(QtWidgets.QFrame):
                         self.view.on_action_redo()
                         return True
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                if obj is self.note_edit:
-                    if mods & Qt.KeyboardModifier.ShiftModifier:
-                        self.note_edit.insertPlainText('\n')
-                        return True
-                    self.commit_and_close()
-                    return True
                 if mods & Qt.KeyboardModifier.ControlModifier:
                     self.commit_and_close()
                     return True
+                # Inside note_edit, plain Enter inserts a normal newline (handled by QPlainTextEdit)
         return super().eventFilter(obj, event)

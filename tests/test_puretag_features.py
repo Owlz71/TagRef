@@ -641,10 +641,46 @@ def test_image_annotator_and_undo(qtbot, tmp_path):
     qtbot.addWidget(dlg)
     dlg.show()
     qtbot.wait(20)
-    # Verify NO button in the annotator toolbar is clipped below its sizeHint width
-    for btn in dlg.findChildren(QtWidgets.QPushButton):
-        if btn.isVisible() and btn.text():
-            assert btn.width() >= btn.sizeHint().width(), f'Clipped button: {btn.text()}'
+    # Switch to mosaic (shows mosaic brush/rect toggle in row 2) and verify NO button clips or overlaps
+    dlg._select_tool('mosaic_brush')
+    qtbot.wait(20)
+    assert dlg._mosaic_mode_widget.isVisible()
+    assert dlg.canvas.active_tool == 'mosaic_brush'
+    vis_btns = [b for b in dlg.findChildren(QtWidgets.QPushButton) if b.isVisible() and b.text()]
+    for btn in vis_btns:
+        assert btn.width() >= btn.sizeHint().width(), f'Clipped button: {btn.text()}'
+
+    # Plain wheel changes stroke_percent and syncs slider & % label; Ctrl+Wheel zooms canvas
+    orig_pct = dlg.canvas.stroke_percent
+    orig_zoom = dlg.canvas._zoom
+    ev_up = QtGui.QWheelEvent(
+        QtCore.QPointF(100, 100), QtCore.QPointF(100, 100),
+        QtCore.QPoint(0, 0), QtCore.QPoint(0, 120),
+        QtCore.Qt.MouseButton.NoButton, QtCore.Qt.KeyboardModifier.NoModifier,
+        QtCore.Qt.ScrollPhase.NoScrollPhase, False,
+    )
+    dlg.canvas.wheelEvent(ev_up)
+    assert dlg.canvas.stroke_percent == orig_pct + 5
+    assert dlg.width_slider.value() == orig_pct + 5
+    assert dlg.width_pct_lbl.text() == f'{orig_pct + 5}%'
+    assert dlg.canvas._zoom == orig_zoom
+
+    ev_ctrl = QtGui.QWheelEvent(
+        QtCore.QPointF(100, 100), QtCore.QPointF(100, 100),
+        QtCore.QPoint(0, 0), QtCore.QPoint(0, 120),
+        QtCore.Qt.MouseButton.NoButton, QtCore.Qt.KeyboardModifier.ControlModifier,
+        QtCore.Qt.ScrollPhase.NoScrollPhase, False,
+    )
+    dlg.canvas.wheelEvent(ev_ctrl)
+    assert dlg.canvas._zoom > orig_zoom
+
+    # Test mosaic brush rendering on a checkerboard-like pattern
+    dlg.canvas.annotations.append(AnnotationItem(
+        tool='mosaic_brush',
+        color=QtGui.QColor('#FF3B30'),
+        width=24,
+        points=[QtCore.QPointF(30, 80), QtCore.QPointF(90, 80)],
+    ))
 
     # Draw a red rectangle and arrow
     dlg.canvas.annotations.append(AnnotationItem(
@@ -1172,6 +1208,110 @@ def test_close_scene_rebuilds_non_overlapping_recent_cards_and_empty_ctrl_w_clos
             settings.setValue('path', p)
         settings.endArray()
         settings.sync()
+
+
+def test_animated_gif_playback_auto_pause_and_persistence(tmp_path, qtbot):
+    """Animated GIFs play via CacheNone QMovie, auto-pause when off-screen, and persist across .trf save/load."""
+    import time
+    from PIL import Image
+    from beeref.fileio.image import load_image
+    from beeref.fileio.sql import SQLiteIO
+    from beeref.items import BeePixmapItem, is_animated_image_file
+    from beeref.scene import BeeGraphicsScene
+
+    # Create a real 2-frame animated GIF + a 1-frame static GIF
+    anim_gif = tmp_path / 'anim.gif'
+    f0 = Image.new('RGBA', (64, 64), (255, 40, 40, 255))
+    f1 = Image.new('RGBA', (64, 64), (40, 220, 80, 255))
+    f0.save(anim_gif, save_all=True, append_images=[f1], duration=40, loop=0)
+
+    static_gif = tmp_path / 'static.gif'
+    f0.save(static_gif, format='GIF')
+
+    assert is_animated_image_file(str(anim_gif))
+    assert not is_animated_image_file(str(static_gif))
+
+    # Static GIF should not create a QMovie
+    s_img, s_path = load_image(str(static_gif))
+    s_item = BeePixmapItem.create_from_data(item=BeePixmapItem(s_img, s_path))
+    assert s_item._movie is None
+    assert not s_item.is_animated()
+
+    # Animated GIF should create a CacheNone QMovie and advance frames
+    a_img, a_path = load_image(str(anim_gif))
+    raw_item = BeePixmapItem(a_img, a_path)
+    raw_item.apply_auto_trim_if_enabled()  # should skip trim for animated GIF
+    item = BeePixmapItem.create_from_data(item=raw_item)
+    assert item.is_animated()
+    assert item._movie is not None
+    assert item._movie.cacheMode() == QtGui.QMovie.CacheMode.CacheNone
+
+    scene = BeeGraphicsScene(QtGui.QUndoStack())
+    scene.addItem(item)
+    item._last_paint_ts = time.monotonic()
+    qtbot.wait(90)
+    assert item._movie.state() == QtGui.QMovie.MovieState.Running
+
+    # Simulate off-screen (>0.6s since last paint) -> auto-pause to save CPU
+    item._last_paint_ts = time.monotonic() - 1.5
+    item._on_movie_frame_changed(1)
+    assert item._movie.state() == QtGui.QMovie.MovieState.Paused
+    assert item._movie_paused_by_viewport is True
+
+    # Save to .trf and reload -> animation should automatically re-initialize
+    trf = tmp_path / 'gif_board.trf'
+    pool_dir = tmp_path / 'pool'
+    io_w = SQLiteIO(str(trf), scene, create_new=True)
+    io_w.pool_root = str(pool_dir)
+    io_w.write()
+    item.stop_animation()
+
+    scene2 = BeeGraphicsScene(QtGui.QUndoStack())
+    io_r = SQLiteIO(str(trf), scene2, readonly=True)
+    io_r.pool_root = str(pool_dir)
+    io_r.read()
+    scene2.add_queued_items()
+    loaded = list(scene2.items_by_type(BeePixmapItem.TYPE))
+    assert len(loaded) == 1
+    assert loaded[0].is_animated()
+    assert loaded[0]._movie is not None
+    loaded[0].stop_animation()
+
+    # Verify opening DocTagPopover on a playing GIF does NOT steal focus or flicker
+    from PyQt6 import QtWidgets
+    from beeref.view import BeeGraphicsView
+    app = QtCore.QCoreApplication.instance()
+    win = QtWidgets.QMainWindow()
+    qtbot.addWidget(win)
+    view = BeeGraphicsView(app, parent=win)
+    win.setCentralWidget(view)
+    win.resize(900, 650)
+    win.show()
+    qtbot.waitExposed(win)
+
+    a_img2, a_path2 = load_image(str(anim_gif))
+    gif_item = BeePixmapItem.create_from_data(item=BeePixmapItem(a_img2, a_path2))
+    view.scene.addItem(gif_item)
+    qtbot.wait(60)
+    assert gif_item._movie.state() == QtGui.QMovie.MovieState.Running
+
+    view.doc_tag_popover.open_for_items([gif_item], QtCore.QPoint(200, 200))
+    view.doc_tag_popover.tag_input.setFocus()
+    qtbot.wait(100)
+    assert view.doc_tag_popover.isVisible()
+    assert view.doc_tag_popover.tag_input.hasFocus()
+    assert gif_item._movie.state() == QtGui.QMovie.MovieState.Paused
+
+    view.doc_tag_popover.commit_and_close()
+    view.viewport().update()
+    qtbot.wait(80)
+    assert gif_item._movie.state() == QtGui.QMovie.MovieState.Running
+
+    gif_item.stop_animation()
+    view._focus_clear_timer.stop()
+    view._alt_poll_timer.stop()
+    view.undo_toast._hide_timer.stop()
+
 
 
 

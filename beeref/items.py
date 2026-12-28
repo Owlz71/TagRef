@@ -22,6 +22,7 @@ from functools import cached_property
 import logging
 import math
 import os.path
+import time
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 from PyQt6.QtCore import Qt
@@ -33,6 +34,22 @@ from beeref.selection import SelectableMixin
 
 
 logger = logging.getLogger(__name__)
+
+ANIMATED_IMAGE_EXTS = {'.gif', '.webp', '.apng', '.mng'}
+
+
+def is_animated_image_file(path) -> bool:
+    """Return True if *path* is an existing local multi-frame animated image (GIF/WebP/APNG)."""
+    if not path or not isinstance(path, str):
+        return False
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in ANIMATED_IMAGE_EXTS or not os.path.isfile(path):
+        return False
+    reader = QtGui.QImageReader(path)
+    if not reader.supportsAnimation():
+        return False
+    count = reader.imageCount()
+    return count > 1 or count == 0
 
 item_registry = {}
 
@@ -129,6 +146,12 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
         self.is_missing_source = False
         self.doc_tags = list(kwargs.get('doc_tags') or [])
         self.doc_note = str(kwargs.get('doc_note') or '')
+        self._movie = None
+        self._movie_path = None
+        self._movie_paused_by_viewport = False
+        self._last_paint_ts = 0.0
+        self._grayscale_frame_num = -1
+        self._grayscale_movie_pixmap = None
         self.reset_crop()
         logger.debug(f'Initialized {self}')
         self.is_image = True
@@ -136,6 +159,119 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
         self.init_selectable()
         self.settings = BeeSettings()
         self.grayscale = False
+
+    def is_animated(self) -> bool:
+        """Return True if this item represents a multi-frame animated image (e.g. GIF)."""
+        if self._movie is not None:
+            return True
+        path = self.source_path or self.filename
+        return bool(path and is_animated_image_file(path))
+
+    def init_animation(self, path=None) -> bool:
+        """Initialize on-demand QMovie playback on the GUI thread (CacheNone for low RAM)."""
+        app = QtWidgets.QApplication.instance()
+        if app is not None and QtCore.QThread.currentThread() != app.thread():
+            return False
+        target = path or self.source_path or self.filename
+        if not target or not is_animated_image_file(target):
+            self.stop_animation()
+            return False
+        abs_target = os.path.abspath(target)
+        if self._movie is not None and self._movie_path == abs_target:
+            return True
+        self.stop_animation()
+        movie = QtGui.QMovie(abs_target)
+        if not movie.isValid():
+            movie.deleteLater()
+            return False
+        # CacheNone avoids caching all uncompressed frames in RAM
+        movie.setCacheMode(QtGui.QMovie.CacheMode.CacheNone)
+        movie.frameChanged.connect(self._on_movie_frame_changed)
+        self._movie = movie
+        self._movie_path = abs_target
+        self._movie_paused_by_viewport = False
+        self._last_paint_ts = time.monotonic()
+        self._grayscale_frame_num = -1
+        self._grayscale_movie_pixmap = None
+        movie.start()
+        return True
+
+    def stop_animation(self):
+        """Stop and dispose QMovie if active."""
+        if self._movie is not None:
+            try:
+                self._movie.frameChanged.disconnect(self._on_movie_frame_changed)
+            except Exception:
+                pass
+            self._movie.stop()
+            self._movie.deleteLater()
+            self._movie = None
+            self._movie_path = None
+            self._movie_paused_by_viewport = False
+            self._grayscale_movie_pixmap = None
+            self._grayscale_frame_num = -1
+
+    def _should_pause_for_overlay(self) -> bool:
+        scene = self.scene()
+        if scene is None:
+            return True
+        if getattr(scene, 'edit_item', None) is not None:
+            return True
+        for v in scene.views():
+            fn = getattr(v, '_has_active_overlay', None)
+            if fn is not None and fn():
+                return True
+        return False
+
+    def _on_movie_frame_changed(self, _frame_num):
+        if self._movie is None:
+            return
+        # Auto-pause when off-screen, hidden, detached, in crop mode, or while editing overlays are open
+        if (self.scene() is None
+                or not self.isVisible()
+                or self.crop_mode
+                or self._should_pause_for_overlay()
+                or (time.monotonic() - self._last_paint_ts) > 0.6):
+            self._movie.setPaused(True)
+            self._movie_paused_by_viewport = True
+            return
+        self.update()
+
+    def _current_display_pixmap(self):
+        """Return the active pixmap (current movie frame if animated, else static pixmap)."""
+        if self._movie is not None and not self.crop_mode:
+            m_pm = self._movie.currentPixmap()
+            if not m_pm.isNull():
+                if not self.grayscale:
+                    return m_pm
+                fnum = self._movie.currentFrameNumber()
+                if self._grayscale_movie_pixmap is None or self._grayscale_frame_num != fnum:
+                    img = QtGui.QImage(
+                        m_pm.size(), QtGui.QImage.Format.Format_Grayscale8)
+                    img.fill(QtGui.QColor(*COLORS['Scene:Canvas']))
+                    p = QtGui.QPainter(img)
+                    p.drawPixmap(0, 0, m_pm)
+                    p.end()
+                    self._grayscale_movie_pixmap = QtGui.QPixmap.fromImage(img)
+                    self._grayscale_frame_num = fnum
+                return self._grayscale_movie_pixmap
+        return self._grayscale_pixmap if self.grayscale else self.pixmap()
+
+    def itemChange(self, change, value):
+        if change == QtWidgets.QGraphicsItem.GraphicsItemChange.ItemSceneHasChanged:
+            if self._movie is not None:
+                if value is None:
+                    # Pause instead of destroying so Undo/Redo can resume seamlessly
+                    self._movie.setPaused(True)
+                    self._movie_paused_by_viewport = True
+                else:
+                    self._last_paint_ts = time.monotonic()
+                    if self._movie.state() == QtGui.QMovie.MovieState.Paused:
+                        self._movie.setPaused(False)
+                    elif self._movie.state() == QtGui.QMovie.MovieState.NotRunning:
+                        self._movie.start()
+                    self._movie_paused_by_viewport = False
+        return super().itemChange(change, value)
 
     @classmethod
     def create_from_data(self, **kwargs):
@@ -159,6 +295,8 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
         if isinstance(raw_doc_tags, list):
             item.doc_tags = [str(t).strip() for t in raw_doc_tags if str(t).strip()]
         item.doc_note = str(data.get('doc_note') or '')
+        if not item.is_missing_source:
+            item.init_animation()
         return item
 
     def __str__(self):
@@ -343,6 +481,8 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
         item.crop = self.crop
         item.doc_tags = list(self.doc_tags)
         item.doc_note = self.doc_note
+        if self._movie_path:
+            item.init_animation(self._movie_path)
         return item
 
     @cached_property
@@ -381,6 +521,12 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
         return gamut
 
     def copy_to_clipboard(self, clipboard):
+        if self._movie_path and os.path.isfile(self._movie_path):
+            mime = QtCore.QMimeData()
+            mime.setUrls([QtCore.QUrl.fromLocalFile(self._movie_path)])
+            mime.setImageData(self._current_display_pixmap().toImage())
+            clipboard.setMimeData(mime)
+            return
         from beeref.fileio.asset_store import export_images_for_clipboard
         exported = export_images_for_clipboard([self])
         if exported:
@@ -466,6 +612,8 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
 
     def apply_auto_trim_if_enabled(self):
         """Auto-trim transparent borders on newly imported images when enabled in settings."""
+        if self.is_animated():
+            return
         if self.settings.valueOrDefault('Import/auto_trim_transparent'):
             new_crop = self.compute_trimmed_crop()
             if new_crop is not None:
@@ -615,7 +763,21 @@ class BeePixmapItem(BeeItemMixin, QtWidgets.QGraphicsPixmapItem):
                 self.draw_crop_rect(painter, handle())
             self.draw_crop_rect(painter, self.crop_temp)
         else:
-            pm = self._grayscale_pixmap if self.grayscale else self.pixmap()
+            if self._movie is not None:
+                self._last_paint_ts = time.monotonic()
+                if self._should_pause_for_overlay():
+                    if self._movie.state() == QtGui.QMovie.MovieState.Running:
+                        self._movie.setPaused(True)
+                        self._movie_paused_by_viewport = True
+                else:
+                    state = self._movie.state()
+                    if state == QtGui.QMovie.MovieState.Paused:
+                        self._movie.setPaused(False)
+                        self._movie_paused_by_viewport = False
+                    elif state == QtGui.QMovie.MovieState.NotRunning:
+                        self._movie.start()
+                        self._movie_paused_by_viewport = False
+            pm = self._current_display_pixmap()
             scene = self.scene()
             dim_for_peek = bool(scene is not None and getattr(scene, 'tag_peek_active', False))
             if dim_for_peek:
