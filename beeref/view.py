@@ -84,6 +84,7 @@ class BeeGraphicsView(MainControlsMixin,
         self._space_held = False
         self._space_press_ts = 0.0
         self._space_panned = False
+        self._suppress_next_context_menu = False
 
         self.scene = BeeGraphicsScene(self.undo_stack)
         self.scene.changed.connect(self.on_scene_changed)
@@ -217,7 +218,23 @@ class BeeGraphicsView(MainControlsMixin,
     def on_undo_clean_changed(self, clean):
         self.update_window_title()
 
+    def _has_focus_highlight(self) -> bool:
+        return bool(
+            getattr(self.scene, 'focus_highlight_items', None)
+            or getattr(self.scene, 'focused_tag', None) is not None
+        )
+
     def on_context_menu(self, point):
+        if self._suppress_next_context_menu:
+            self._suppress_next_context_menu = False
+            return
+        if self.tag_search_overlay.isVisible():
+            self.tag_search_overlay.close_overlay()
+            self.scene.clear_focus_highlight()
+            return
+        if self._has_focus_highlight():
+            self.tag_search_overlay.open_overlay(preserve_selection=True)
+            return
         if hasattr(self, 'doc_tag_popover') and self.doc_tag_popover.isVisible():
             self.doc_tag_popover.commit_and_close()
 
@@ -631,9 +648,10 @@ class BeeGraphicsView(MainControlsMixin,
         self._focus_anim = anim
         anim.start()
 
-        # Briefly highlight the matched tag + its associated images
+        # Keep matched tag + its associated images highlighted persistently
+        # until the user explicitly exits with Esc or Right-Click
+        self._focus_clear_timer.stop()
         self.scene.set_focus_highlight(focus_tag, highlight_items or [])
-        self._focus_clear_timer.start(2800)
 
     def on_action_move_window(self):
         if self.welcome_overlay.isHidden():
@@ -1549,10 +1567,22 @@ class BeeGraphicsView(MainControlsMixin,
     def mousePressEvent(self, event):
         if hasattr(self, 'doc_tag_popover') and self.doc_tag_popover.isVisible():
             self.doc_tag_popover.commit_and_close()
+        if event.button() == Qt.MouseButton.RightButton:
+            if self.tag_search_overlay.isVisible():
+                # 2nd Right-Click: close search overlay & exit highlight completely
+                self.tag_search_overlay.close_overlay()
+                self.scene.clear_focus_highlight()
+                self._suppress_next_context_menu = True
+                event.accept()
+                return
+            if self._has_focus_highlight():
+                # 1st Right-Click: return to last search overlay with query & results preserved
+                self.tag_search_overlay.open_overlay(preserve_selection=True)
+                self._suppress_next_context_menu = True
+                event.accept()
+                return
         if self.tag_search_overlay.isVisible():
             self.tag_search_overlay.close_overlay()
-        if self.scene.focus_highlight_items:
-            self.scene.clear_focus_highlight()
 
         # CSP/PS-style Space + Left-drag pans the viewport smoothly
         if self._space_held and event.button() == Qt.MouseButton.LeftButton:
@@ -1770,10 +1800,10 @@ class BeeGraphicsView(MainControlsMixin,
         return super().eventFilter(obj, event)
 
     def _reset_space_hold(self):
-        if self._space_held:
+        if getattr(self, '_space_held', False):
             self._space_held = False
             self._space_panned = False
-            if self.active_mode is None:
+            if getattr(self, 'active_mode', None) is None:
                 self.viewport().unsetCursor()
 
     def keyPressEvent(self, event):
@@ -1790,6 +1820,10 @@ class BeeGraphicsView(MainControlsMixin,
                 and not self.doc_tag_popover.isVisible()):
             mods = event.modifiers()
             key = event.key()
+            if key == Qt.Key.Key_Escape and self._has_focus_highlight():
+                self.scene.clear_focus_highlight()
+                event.accept()
+                return
             # Reliable Delete / Backspace handling (including numpad Del with KeypadModifier)
             if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self.scene.has_selection():
                 self.on_action_delete_items()

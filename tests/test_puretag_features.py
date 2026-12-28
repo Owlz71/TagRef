@@ -215,8 +215,28 @@ def test_tag_search_overlay_ui(qtbot):
     view.tag_search_overlay._focus_match(view.tag_search_overlay.matches[0])
     assert not view.tag_search_overlay.isVisible()
     assert view.scene.focused_tag is tag
+    assert not view._focus_clear_timer.isActive()
     view.viewport().repaint()
     qtbot.wait(30)
+
+    # Highlight persists until Esc or Right-Click
+    qtbot.keyClick(view, QtCore.Qt.Key.Key_Escape)
+    assert view.scene.focused_tag is None
+    assert not view.scene.focus_highlight_items
+
+    # Re-trigger highlight and verify 1st Right-Click returns to search with query/results preserved,
+    # and 2nd Right-Click closes search & exits highlight completely
+    view.scene.set_focus_highlight(tag, [img])
+    view.on_context_menu(QtCore.QPoint(50, 50))
+    assert view.tag_search_overlay.isVisible()
+    assert view.tag_search_overlay.search_input.text() == '武器'
+    assert len(view.tag_search_overlay.matches) == 1
+    assert view.scene.focused_tag is tag
+
+    view.on_context_menu(QtCore.QPoint(50, 50))
+    assert not view.tag_search_overlay.isVisible()
+    assert view.scene.focused_tag is None
+    assert not view.scene.focus_highlight_items
 
     # Test Space key: short tap fills window with selected image, tap again restores;
     # long hold (>= 0.25s) does nothing (CSP habit friendly)

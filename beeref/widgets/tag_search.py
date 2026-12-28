@@ -401,7 +401,7 @@ class TagSearchOverlay(QtWidgets.QFrame):
         self.search_input.setPlaceholderText(
             '搜索全部 Tag / 备注描述...  (↑↓ 切换 · Enter 定位 · Shift+Enter 选中整组 · Esc 关闭)')
 
-    def open_overlay(self):
+    def open_overlay(self, preserve_selection: bool = False):
         self._sync_mode_ui()
         if not self._is_doc_mode():
             dist = int(self.view.settings.valueOrDefault('Tags/default_radius'))
@@ -413,12 +413,16 @@ class TagSearchOverlay(QtWidgets.QFrame):
             self.show_links_cb.setChecked(bool(self.view.scene.show_all_tag_links))
             self.show_links_cb.blockSignals(False)
 
+        prev_idx = self.current_index if preserve_selection else -1
         self.reposition()
         self.show()
         self.raise_()
         self.search_input.setFocus()
-        self.search_input.selectAll()
+        if not preserve_selection:
+            self.search_input.selectAll()
         self.refresh_results()
+        if preserve_selection and 0 <= prev_idx < len(self.cards):
+            self._set_selected_index(prev_idx)
 
     def close_overlay(self):
         self.hide()
@@ -664,6 +668,19 @@ class TagSearchOverlay(QtWidgets.QFrame):
             highlight_items=[image_item],
         )
         self.close_overlay()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.RightButton:
+            self.view.scene.clear_focus_highlight()
+            self.close_overlay()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def contextMenuEvent(self, event):
+        self.view.scene.clear_focus_highlight()
+        self.close_overlay()
+        event.accept()
 
     def eventFilter(self, obj, event):
         if obj is self.search_input and event.type() == QtCore.QEvent.Type.KeyPress:
