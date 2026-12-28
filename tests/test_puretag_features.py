@@ -218,14 +218,20 @@ def test_tag_search_overlay_ui(qtbot):
     view.viewport().repaint()
     qtbot.wait(30)
 
-    # Test Space key: fill window with selected image, press again to restore
+    # Test Space key: short tap fills window with selected image, tap again restores;
+    # long hold (>= 0.25s) does nothing (CSP habit friendly)
     view.scene.deselect_all_items()
     img.setSelected(True)
     scale_before = view.get_scale()
-    qtbot.keyPress(view, QtCore.Qt.Key.Key_Space)
+    qtbot.keyClick(view, QtCore.Qt.Key.Key_Space)
     assert view.previous_transform is not None
     assert view.get_scale() != scale_before
+    qtbot.keyClick(view, QtCore.Qt.Key.Key_Space)
+    assert view.previous_transform is None
+
     qtbot.keyPress(view, QtCore.Qt.Key.Key_Space)
+    qtbot.wait(280)
+    qtbot.keyRelease(view, QtCore.Qt.Key.Key_Space)
     assert view.previous_transform is None
 
     # Test T key: creates new Tag and enters edit mode immediately + shows TextFormatBar

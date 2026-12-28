@@ -19,6 +19,7 @@ import logging
 import os
 import os.path
 import sys
+import time
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 from PyQt6.QtCore import Qt
@@ -80,6 +81,9 @@ class BeeGraphicsView(MainControlsMixin,
         self.filename = None
         self.previous_transform = None
         self.active_mode = None
+        self._space_held = False
+        self._space_press_ts = 0.0
+        self._space_panned = False
 
         self.scene = BeeGraphicsScene(self.undo_stack)
         self.scene.changed.connect(self.on_scene_changed)
@@ -1549,6 +1553,16 @@ class BeeGraphicsView(MainControlsMixin,
             self.tag_search_overlay.close_overlay()
         if self.scene.focus_highlight_items:
             self.scene.clear_focus_highlight()
+
+        # CSP/PS-style Space + Left-drag pans the viewport smoothly
+        if self._space_held and event.button() == Qt.MouseButton.LeftButton:
+            self._space_panned = True
+            self.active_mode = self.PAN_MODE
+            self.event_start = event.position()
+            self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+
         if self.mousePressEventMainControls(event):
             return
 
@@ -1640,8 +1654,11 @@ class BeeGraphicsView(MainControlsMixin,
     def mouseReleaseEvent(self, event):
         if self.active_mode == self.PAN_MODE:
             logger.trace('End pan')
-            self.viewport().unsetCursor()
             self.active_mode = None
+            if self._space_held:
+                self.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
+            else:
+                self.viewport().unsetCursor()
             event.accept()
             return
         if self.active_mode == self.ZOOM_MODE:
@@ -1749,7 +1766,15 @@ class BeeGraphicsView(MainControlsMixin,
                     return True
         elif etype == QtCore.QEvent.Type.WindowDeactivate:
             self._stop_tag_peek()
+            self._reset_space_hold()
         return super().eventFilter(obj, event)
+
+    def _reset_space_hold(self):
+        if self._space_held:
+            self._space_held = False
+            self._space_panned = False
+            if self.active_mode is None:
+                self.viewport().unsetCursor()
 
     def keyPressEvent(self, event):
         if self.keyPressEventMainControls(event):
@@ -1781,7 +1806,14 @@ class BeeGraphicsView(MainControlsMixin,
                     event.accept()
                     return
                 if key == Qt.Key.Key_Space:
-                    self.on_action_focus_selection()
+                    if event.isAutoRepeat():
+                        event.accept()
+                        return
+                    self._space_held = True
+                    self._space_press_ts = time.monotonic()
+                    self._space_panned = False
+                    if self.active_mode is None:
+                        self.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
                     event.accept()
                     return
 
@@ -1790,10 +1822,25 @@ class BeeGraphicsView(MainControlsMixin,
     def keyReleaseEvent(self, event):
         if event.key() == Qt.Key.Key_Alt and not event.isAutoRepeat():
             self._stop_tag_peek()
+        elif event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+            if self._space_held:
+                was_panned = self._space_panned
+                held_sec = time.monotonic() - self._space_press_ts
+                self._space_held = False
+                self._space_panned = False
+                if self.active_mode is None:
+                    self.viewport().unsetCursor()
+                # Short tap (< 0.25s) without panning keeps zoom-to-selection toggle;
+                # long hold or Space+drag pan does nothing on release (CSP habit friendly)
+                if not was_panned and held_sec < 0.25:
+                    self.on_action_focus_selection()
+                event.accept()
+                return
         super().keyReleaseEvent(event)
 
     def focusOutEvent(self, event):
         self._stop_tag_peek()
+        self._reset_space_hold()
         super().focusOutEvent(event)
 
     def leaveEvent(self, event):
